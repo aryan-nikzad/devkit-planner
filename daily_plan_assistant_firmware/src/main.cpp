@@ -1,0 +1,3416 @@
+#include <Arduino.h>
+#include <LiquidCrystal.h>
+#include <LittleFS.h>
+#include <Preferences.h>
+#include <WiFi.h>
+#include <time.h>
+#include <sys/time.h>
+#include <vector>
+#include <stdio.h>
+#include <stdlib.h>
+#include <ctype.h>
+
+#include <cstring>
+#include <algorithm>
+#include "config.h"
+#include "prayer_times.h"
+
+#if __has_include("secrets.h")
+  #include "secrets.h"
+#else
+  #define WIFI_SSID ""
+  #define WIFI_PASSWORD ""
+#endif
+
+// -----------------------------------------------------------------------------
+// Hardware
+// -----------------------------------------------------------------------------
+LiquidCrystal lcd(Config::LCD_RS, Config::LCD_EN,
+                  Config::LCD_D4, Config::LCD_D5,
+                  Config::LCD_D6, Config::LCD_D7);
+Preferences preferences;
+PrayerTimesStore prayerTimes;
+
+// Arduino-ESP32 2.x and 3.x LEDC compatibility.
+constexpr uint8_t LCD_PWM_CHANNEL = 0;
+constexpr uint8_t SPEAKER_PWM_CHANNEL = 1;
+bool speakerAttached = false;
+
+bool pwmAttachPin(uint8_t pin, uint8_t channel, uint32_t frequency, uint8_t resolution) {
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+  (void)channel;
+  return ledcAttach(pin, frequency, resolution);
+#else
+  double actualFrequency = ledcSetup(channel, frequency, resolution);
+  if (actualFrequency <= 0.0) return false;
+  ledcAttachPin(pin, channel);
+  return true;
+#endif
+}
+
+void pwmWriteDuty(uint8_t pin, uint8_t channel, uint32_t duty) {
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+  (void)channel;
+  ledcWrite(pin, duty);
+#else
+  (void)pin;
+  ledcWrite(channel, duty);
+#endif
+}
+
+void pwmWriteToneCompat(uint8_t pin, uint8_t channel, uint32_t frequency) {
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+  (void)channel;
+  ledcWriteTone(pin, frequency);
+#else
+  (void)pin;
+  ledcWriteTone(channel, frequency);
+#endif
+}
+
+uint32_t pwmChangeFrequencyCompat(uint8_t pin, uint8_t channel, uint32_t frequency, uint8_t resolution) {
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+  (void)channel;
+  return ledcChangeFrequency(pin, frequency, resolution);
+#else
+  (void)pin;
+  return ledcChangeFrequency(channel, frequency, resolution);
+#endif
+}
+
+void pwmDetachPin(uint8_t pin, uint8_t channel) {
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+  (void)channel;
+  ledcWrite(pin, 0);
+  ledcDetach(pin);
+#else
+  (void)pin;
+  ledcWrite(channel, 0);
+  ledcDetachPin(pin);
+#endif
+}
+
+void wakeLight(bool enabled) {
+  const uint8_t level = enabled ? LOW : HIGH; // Both relay modules are active LOW.
+  digitalWrite(Config::RELAY_LEFT, level);
+  digitalWrite(Config::RELAY_RIGHT, level);
+}
+
+void speakerSilence() {
+  if (speakerAttached) pwmWriteDuty(Config::SPEAKER, SPEAKER_PWM_CHANNEL, 0);
+  else digitalWrite(Config::SPEAKER, LOW);
+}
+
+void speakerTone(uint16_t frequency) {
+  if (frequency == 0) { speakerSilence(); return; }
+  if (!speakerAttached) {
+    if (!pwmAttachPin(Config::SPEAKER, SPEAKER_PWM_CHANNEL, frequency, Config::SPEAKER_PWM_BITS)) {
+      pinMode(Config::SPEAKER, OUTPUT);
+      digitalWrite(Config::SPEAKER, LOW);
+      Serial.println("[audio] PWM attach failed on speaker GPIO.");
+      return;
+    }
+    speakerAttached = true;
+  }
+  pwmWriteToneCompat(Config::SPEAKER, SPEAKER_PWM_CHANNEL, frequency);
+}
+
+void speakerStop() {
+  if (speakerAttached) {
+    pwmWriteDuty(Config::SPEAKER, SPEAKER_PWM_CHANNEL, 0);
+    pwmDetachPin(Config::SPEAKER, SPEAKER_PWM_CHANNEL);
+    speakerAttached = false;
+  }
+  pinMode(Config::SPEAKER, OUTPUT);
+  digitalWrite(Config::SPEAKER, LOW);
+}
+
+// -----------------------------------------------------------------------------
+// Application state and persisted data
+// -----------------------------------------------------------------------------
+enum class State : uint16_t {
+  SLEEP_SCREEN = 0,
+  START_PROMPT,
+  RESUME_PROMPT,
+  RESUME_STEP,
+  WAKE_ALARM,
+
+  SHOWER,
+  GET_READY,
+  WAIT_FAJR,
+  FAJR_PRAYER,
+  GYM_CLOTHES_RECHECK,
+  GO_NATURE,
+  RELAX_TIMER,
+  RELAX_ALARM,
+  RETURN_HOME_AFTER_RELAX,
+
+  ORG_QUESTION,
+  ORG_START,
+  MASTER_ENTRY,
+  MASTER_REVIEW_GOAL,
+  MASTER_REVIEW_HORIZONS,
+  MASTER_REVIEW_HORIZON_CURRENT,
+  MASTER_MARK_HORIZON_DONE,
+  MASTER_MILESTONES,
+  MASTER_WRITE_MILESTONES,
+  MASTER_REVIEW_MILESTONE_CURRENT,
+  MASTER_MARK_MILESTONE_DONE,
+  MASTER_TASKS,
+  MASTER_WRITE_TASKS,
+  MASTER_BUILD_0,
+  MASTER_BUILD_1,
+  MASTER_BUILD_2,
+  MASTER_BUILD_3,
+  MASTER_BUILD_4,
+  MASTER_BUILD_5,
+  MASTER_BUILD_6,
+  MASTER_BUILD_7,
+  MASTER_SUCCESS,
+  MASTER_WALL_1,
+  MASTER_WALL_2,
+  MASTER_WALL_3,
+
+  WORK_PRECHECK,
+  WORK_START,
+  POMO_TIMER,
+  POMO_ALARM,
+  POMO_BREAK,
+
+  PRAYER_PROMPT,
+  LUNCH_ASK,
+  LUNCH_FOOD,
+  LUNCH_COOK,
+  LUNCH_START_EAT,
+  LUNCH_EAT,
+
+  FLOWB_HOME_OUTSIDE,
+  FLOWB_GYM_CLOTHES,
+  FLOWB_CHANGE_GYM,
+  PREP_BATH,
+  PREP_CLOTHES,
+  GO_PARK,
+  WAIT_GATE,
+  CALL_ASK,
+  CALL_TIMER,
+  CALL_BREAK,
+  CALL_ALARM,
+  CALL_AGAIN,
+  VENUE_START,
+  GYM_TIMER,
+  GYM_ALARM,
+  GYM_BREAK,
+  GYM_CONTINUE,
+  RETURN_HOME_AFTER_GYM,
+
+  EVENING_HOME,
+  EVENING_PRAY_QUESTION,
+  DINNER_ASK,
+  DINNER_FOOD,
+  DINNER_COOK,
+  DINNER_START_EAT,
+  DINNER_EAT,
+
+  SLEEP_STEP_1,
+  SLEEP_STEP_2,
+  SLEEP_STEP_3,
+  SLEEP_STEP_4,
+  SLEEP_STEP_5,
+  SLEEP_STEP_6,
+  FINAL_PRAYER_WAIT,
+  DONE_SLEEP
+};
+
+enum class Location : uint8_t { HOME = 0, OUTSIDE = 1 };
+enum class WorkContext : uint8_t { ORGANIZE = 0, NORMAL_WORK = 1 };
+enum class MealContext : uint8_t { NONE = 0, LUNCH = 1, DINNER = 2 };
+enum class TimerMode : uint8_t { NONE = 0, COUNTDOWN, COUNT_UP, CLOCK_WAIT };
+
+enum ProgressFlag : uint32_t {
+  PF_DAY_STARTED       = 1UL << 0,
+  PF_WAKE_COMPLETE     = 1UL << 1,
+  PF_RELAX_COMPLETE    = 1UL << 2,
+  PF_RETURNED_HOME_AM  = 1UL << 3,
+  PF_ORGANIZE_COMPLETE = 1UL << 4,
+  PF_MASTER_COMPLETE   = 1UL << 5,
+  PF_WORK_OVER         = 1UL << 6,
+  PF_GYMLIB_COMPLETE   = 1UL << 7,
+  PF_RETURNED_HOME_PM  = 1UL << 8,
+  PF_SLEEP_COMPLETE    = 1UL << 9,
+  PF_SHOWER_COMPLETE   = 1UL << 10
+};
+
+struct SavedState {
+  uint32_t magic;
+  uint16_t version;
+  uint16_t state;
+  uint16_t nextD;
+  uint16_t nextC;
+  uint16_t interruptedState;
+  uint16_t interruptedNextD;
+  uint32_t dateKey;
+  uint32_t flags;
+  uint32_t lastSavedEpoch;
+  uint8_t prayerDone;
+  uint8_t callsDone;
+  uint8_t workSessionsDone;
+  uint8_t location;
+  uint8_t lunchDecision;  // 0 unknown, 1 no, 2 yes
+  uint8_t lunchEaten;
+  uint8_t dinnerDecision; // 0 unknown, 1 no, 2 yes
+  uint8_t dinnerEaten;
+  uint8_t reserved[6];
+};
+
+SavedState saved{};
+State state = State::SLEEP_SCREEN;
+State prayerReturnState = State::SLEEP_SCREEN;
+State afterPomodoroBreak = State::WORK_PRECHECK;
+State recoveryState = State::SLEEP_SCREEN;
+State recoveryNextD = State::SLEEP_SCREEN;
+Location locationState = Location::HOME;
+WorkContext workContext = WorkContext::NORMAL_WORK;
+MealContext mealContext = MealContext::NONE;
+TimerMode timerMode = TimerMode::NONE;
+
+bool clockReady = false;
+bool wifiReady = false;
+bool bootedBeforeFajr = false;
+bool wakeAlarmActive = false;
+bool startWindowCountdown = false;
+bool pendingEveningResume = false;
+State pendingEveningResumeTarget = State::DINNER_ASK;
+bool eveningPrayerAllowed = false; // RAM-only by specification
+bool prayerCheckActive = false;
+bool inFlowB = false;
+bool callEndedDuringBreak = false;
+bool callWasForcedToStop = false;
+bool relaxWillSkipHome = false;
+bool wakeClothesAreGymSuit = false;
+bool displayDirty = true;
+bool timerDisplayDirty = true;
+
+uint8_t currentPrayerIndex = 0;
+uint8_t prayerScanIndex = 0;
+uint8_t wakeAlarmStage = 0;
+uint8_t masterBuildIndex = 0;
+uint8_t sleepStepIndex = 0;
+uint8_t callsAtStartOfToday = 0;
+uint8_t lastShownMinute = 255;
+uint32_t lastClockSaveMs = 0;
+uint32_t lastTimerDisplayMs = 0;
+uint32_t timerStartMs = 0;
+uint32_t timerDurationMs = 0;
+uint32_t timerLastRenderedMinute = UINT32_MAX;
+uint32_t wakeStageStartMs = 0;
+uint32_t audioPatternStartMs = 0;
+uint32_t audioPatternIndex = 0;
+uint32_t lastWakeBlinkMs = 0;
+bool wakeBlinkOn = false;
+uint32_t relaxEndEpoch = 0;
+uint32_t gateEpoch = 0;
+uint32_t mealElapsedSeconds = 0;
+uint32_t timerDisplayStartMs = 0;
+uint8_t alarmBeepIndex = 0;
+uint32_t alarmPatternMs = 0;
+
+String lcdLines[2] = {"", ""};
+String currentMessage;
+
+// UART debug console. Simulation is volatile and never written to flash.
+bool debugClockEnabled = false;
+bool debugSessionActive = false;
+time_t debugClockBaseEpoch = 0;
+uint32_t debugClockBaseMillis = 0;
+uint16_t debugSpeedFactor = 1;
+bool uartScreenTrace = false;
+char uartLineBuffer[160] = {0};
+uint8_t uartLineLength = 0;
+constexpr uint8_t UART_HISTORY_SIZE = 10;
+char uartHistory[UART_HISTORY_SIZE][160] = {{0}};
+char uartDraft[160] = {0};
+uint8_t uartHistoryCount = 0;
+uint8_t uartHistoryNext = 0;
+int8_t uartHistoryOffset = -1;
+uint8_t uartEscapeState = 0;
+bool uartIgnoreNextLineFeed = false;
+bool debugToneActive = false;
+uint32_t debugToneStopMillis = 0;
+bool debugRelayPulseActive = false;
+uint32_t debugRelayPulseStopMillis = 0;
+uint8_t lcdContrastPercent = Config::LCD_CONTRAST_PERCENT;
+bool lcdContrastEnabled = true;
+uint32_t lcdContrastFrequency = Config::LCD_PWM_HZ;
+
+// Button debouncing.
+struct ButtonDebouncer {
+  uint8_t pin;
+  bool stableHigh;
+  bool lastReadingHigh;
+  uint32_t lastChangeMs;
+  explicit ButtonDebouncer(uint8_t inputPin)
+      : pin(inputPin), stableHigh(true), lastReadingHigh(true), lastChangeMs(0) {}
+};
+ButtonDebouncer buttonC(Config::BUTTON_C);
+ButtonDebouncer buttonD(Config::BUTTON_D);
+
+enum class Button : uint8_t { NONE, C, D };
+
+// -----------------------------------------------------------------------------
+// Time helpers
+// -----------------------------------------------------------------------------
+time_t nowEpoch() {
+  if (!debugClockEnabled) return time(nullptr);
+  const uint64_t elapsedRealMs = static_cast<uint32_t>(millis() - debugClockBaseMillis);
+  const uint64_t elapsedSimSeconds = (elapsedRealMs * debugSpeedFactor) / 1000ULL;
+  return debugClockBaseEpoch + static_cast<time_t>(elapsedSimSeconds);
+}
+
+void setDebugClockEpoch(time_t epoch) {
+  debugSessionActive = true;
+  debugClockBaseEpoch = epoch;
+  debugClockBaseMillis = millis();
+  debugClockEnabled = true;
+}
+
+uint64_t scaledElapsedMs(uint32_t startMillis) {
+  const uint32_t elapsed = static_cast<uint32_t>(millis() - startMillis);
+  return static_cast<uint64_t>(elapsed) * debugSpeedFactor;
+}
+
+void changeDebugSpeed(uint16_t newSpeed) {
+  if (newSpeed == 0) return;
+  const uint32_t nowMs = millis();
+  const uint16_t oldSpeed = debugSpeedFactor;
+  if (timerMode != TimerMode::NONE) {
+    const uint64_t elapsedScaled = static_cast<uint64_t>(static_cast<uint32_t>(nowMs - timerStartMs)) * oldSpeed;
+    timerStartMs = nowMs - static_cast<uint32_t>(elapsedScaled / newSpeed);
+  }
+  if (wakeAlarmActive) {
+    const uint64_t elapsedScaled = static_cast<uint64_t>(static_cast<uint32_t>(nowMs - wakeStageStartMs)) * oldSpeed;
+    wakeStageStartMs = nowMs - static_cast<uint32_t>(elapsedScaled / newSpeed);
+  }
+  debugSpeedFactor = newSpeed;
+}
+
+bool getLocalTimeSafe(tm &out) {
+  time_t now = nowEpoch();
+  if (now < 1767225600) return false; // 2026-01-01 UTC; prevents treating epoch zero as a valid clock.
+  localtime_r(&now, &out);
+  return true;
+}
+
+int32_t makeDateKey(const tm &value) {
+  return (value.tm_year + 1900) * 10000 + (value.tm_mon + 1) * 100 + value.tm_mday;
+}
+
+bool isGymDay(const tm &value);
+
+uint16_t currentMinuteOfDay(const tm &value) {
+  return static_cast<uint16_t>(value.tm_hour * 60 + value.tm_min);
+}
+
+bool todayIsGymDay() {
+  tm local{};
+  return getLocalTimeSafe(local) && isGymDay(local);
+}
+
+bool isFlowBState(State s) {
+  switch (s) {
+    case State::FLOWB_HOME_OUTSIDE: case State::FLOWB_GYM_CLOTHES:
+    case State::FLOWB_CHANGE_GYM: case State::PREP_BATH:
+    case State::PREP_CLOTHES: case State::GO_PARK: case State::WAIT_GATE:
+    case State::CALL_ASK: case State::CALL_TIMER: case State::CALL_BREAK:
+    case State::CALL_ALARM: case State::CALL_AGAIN: case State::VENUE_START:
+    case State::GYM_TIMER: case State::GYM_ALARM: case State::GYM_BREAK:
+    case State::GYM_CONTINUE: case State::RETURN_HOME_AFTER_GYM:
+      return true;
+    default: return false;
+  }
+}
+
+bool isFlowCResumeState(State s) {
+  switch (s) {
+    case State::DINNER_ASK: case State::DINNER_FOOD: case State::DINNER_COOK:
+    case State::DINNER_START_EAT: case State::DINNER_EAT:
+    case State::SLEEP_STEP_1: case State::SLEEP_STEP_2: case State::SLEEP_STEP_3:
+    case State::SLEEP_STEP_4: case State::SLEEP_STEP_5: case State::SLEEP_STEP_6:
+    case State::FINAL_PRAYER_WAIT: case State::DONE_SLEEP:
+      return true;
+    default: return false;
+  }
+}
+
+uint32_t secondsSinceLocalMidnight(const tm &value) {
+  return static_cast<uint32_t>(value.tm_hour * 3600 + value.tm_min * 60 + value.tm_sec);
+}
+
+String twoDigits(int value) {
+  return value < 10 ? "0" + String(value) : String(value);
+}
+
+String formatClock(uint16_t minuteOfDay) {
+  return twoDigits(minuteOfDay / 60) + ":" + twoDigits(minuteOfDay % 60);
+}
+
+bool isGymDay(const tm &value) {
+  return value.tm_wday == 1 || value.tm_wday == 4 || value.tm_wday == 5; // Mon, Thu, Fri
+}
+
+String selectedActivity() {
+  tm local{};
+  if (!getLocalTimeSafe(local)) return "GYM / LIBRARY";
+  return isGymDay(local) ? "GYM" : "LIBRARY";
+}
+
+bool getTodayPrayerDay(PrayerDay &day) {
+  tm local{};
+  if (!getLocalTimeSafe(local)) return false;
+  return prayerTimes.find(makeDateKey(local), day);
+}
+
+bool prayerArrived(uint8_t index, const PrayerDay &day, uint16_t minuteNow) {
+  uint16_t at = index == 0 ? day.fajrMinute : (index == 1 ? day.dhuhrMinute : day.maghribMinute);
+  return minuteNow >= at;
+}
+
+uint16_t prayerMinute(uint8_t index, const PrayerDay &day) {
+  return index == 0 ? day.fajrMinute : (index == 1 ? day.dhuhrMinute : day.maghribMinute);
+}
+
+String prayerName(uint8_t index) {
+  if (index == 0) return "FAJR";
+  if (index == 1) return "DHUHR + ASR";
+  return "MAGHRIB + ISHA";
+}
+
+String prayerMessage(uint8_t index) {
+  if (index == 0) return "DO FAJR PRAYER / PRESS D WHEN DONE";
+  if (index == 1) return "DO DUHR PRAYER, THEN ASR / PRESS D WHEN DONE";
+  return "DO MAGHRIB PRAYER, THEN ISHA / PRESS D WHEN DONE";
+}
+
+bool hasPendingArrivedPrayer() {
+  PrayerDay day{};
+  tm local{};
+  if (!getLocalTimeSafe(local) || !prayerTimes.find(makeDateKey(local), day)) return false;
+  uint16_t minuteNow = currentMinuteOfDay(local);
+  for (uint8_t i = 0; i < 3; ++i) {
+    if (!(saved.prayerDone & (1U << i)) && prayerArrived(i, day, minuteNow)) return true;
+  }
+  return false;
+}
+
+bool workCanFit(uint16_t minutesNeeded) {
+  tm local{};
+  if (!getLocalTimeSafe(local)) return false;
+  uint32_t nowSeconds = secondsSinceLocalMidnight(local);
+  return nowSeconds + static_cast<uint32_t>(minutesNeeded) * 60UL <=
+         static_cast<uint32_t>(Config::WORK_CUTOFF) * 60UL;
+}
+
+// -----------------------------------------------------------------------------
+// LCD display: every screen is composed to fit the physical 16x2 display.
+// Full wording remains available over UART with the SCREEN command.
+// -----------------------------------------------------------------------------
+String fitLcdLine(String value) {
+  value.trim();
+  if (value.length() > 16) value = value.substring(0, 15) + "~";
+  while (value.length() < 16) value += ' ';
+  return value;
+}
+
+void renderLcd() {
+  lcd.setCursor(0, 0);
+  lcd.print(fitLcdLine(lcdLines[0]));
+  lcd.setCursor(0, 1);
+  lcd.print(fitLcdLine(lcdLines[1]));
+  displayDirty = false;
+}
+
+void setLcdRows(const String &first, const String &second) {
+  lcdLines[0] = first;
+  lcdLines[1] = second;
+  displayDirty = true;
+  renderLcd();
+}
+
+String firstNumberIn(const String &text) {
+  String number;
+  bool found = false;
+  for (size_t i = 0; i < text.length(); ++i) {
+    char c = text[i];
+    if (c >= '0' && c <= '9') {
+      number += c;
+      found = true;
+    } else if (found) {
+      break;
+    }
+  }
+  return number;
+}
+
+String mealProgressLine(const String &text) {
+  int separator = text.indexOf(" / ");
+  if (separator < 0) return "0m/25m";
+  String progress = text.substring(separator + 3);
+  int space = progress.indexOf(' ');
+  if (space >= 0) progress = progress.substring(0, space);
+  int slash = progress.indexOf('/');
+  if (slash > 0) return progress.substring(0, slash) + " / " + progress.substring(slash + 1) + " goal";
+  return progress;
+}
+
+void makeCompactDisplay(const String &raw, String &first, String &second) {
+  String text = raw;
+  text.trim();
+  first = "Daily plan ready";
+  second = "D = Continue";
+
+  // Start, sleep, recovery and clock/database errors.
+  if (text.startsWith("SLEEP TILL FAJR / REMAINING:")) {
+    int colon = text.indexOf(':');
+    String remaining = colon >= 0 ? text.substring(colon + 1) : "";
+    remaining.trim();
+    first = "Sleep until Fajr";
+    second = remaining;
+  } else if (text.startsWith("SLEEP TILL FAJR ") && text.indexOf("PRESS D TO START") >= 0) {
+    String remaining = firstNumberIn(text);
+    first = "Fajr in " + remaining + " min";
+    second = "D = Start day";
+  } else if (text.startsWith("PRESS D TO START YOUR DAY")) {
+    first = "Ready to start?";
+    second = "D = Start day";
+  } else if (text.startsWith("WAKEUP!!!")) {
+    first = "Wake up now!";
+    second = "D stops alarm";
+  } else if (text.startsWith("YOUR DAY IS IN PROGRESS")) {
+    first = "Resume your day?";
+    second = "D=Resume C=Reset";
+  } else if (text.startsWith("POWER WAS LOST DURING")) {
+    first = "Did you finish?";
+    second = "D=Yes C=Repeat";
+  } else if (text.startsWith("TIME OR PRAYER CSV") || text.startsWith("NO PRAYER DATA")) {
+    first = "No prayer data";
+    second = "Check CSV + date";
+  } else if (text.startsWith("FILESYSTEM ERROR")) {
+    first = "Storage error";
+    second = "Check LittleFS";
+  } else if (text.startsWith("TIME NOT SET")) {
+    first = "Clock not ready";
+    second = "Check WiFi + NTP";
+
+  // Morning routine and Fajr.
+  } else if (text.startsWith("SHOWER")) {
+    first = "Take a shower";
+    second = "D when finished";
+  } else if (text.startsWith("1. WEAR OUTSIDE CLOTHES") || text.startsWith("1. WEAR YOUR GYM SUIT")) {
+    first = text.startsWith("1. WEAR YOUR GYM SUIT") ? "Wear gym clothes" : "Dress to go out";
+    second = "Bath + wudu; D";
+  } else if (text.startsWith("WAIT ") && text.indexOf("FOR FAJR AZAN") >= 0) {
+    first = "Waiting for Fajr";
+    second = firstNumberIn(text) + " min remaining";
+  } else if (text.startsWith("DO FAJR PRAYER")) {
+    first = "Pray Fajr now";
+    second = "D when finished";
+  } else if (text.startsWith("DO DUHR PRAYER")) {
+    first = "Pray Dhuhr, Asr";
+    second = "D when finished";
+  } else if (text.startsWith("DO MAGHRIB PRAYER")) {
+    first = "Maghrib + Isha";
+    second = "D when finished";
+  } else if (text.startsWith("CHANGE INTO YOUR GYM SUIT")) {
+    first = "Put on gym suit";
+    second = "D when finished";
+  } else if (text.startsWith("GO TO NATURE:")) {
+    first = "Go to the grass";
+    second = "D when at grass";
+  } else if (text.startsWith("RELAX FOR ")) {
+    first = "Relax outside";
+    second = firstNumberIn(text) + " min remaining";
+  } else if (text.startsWith("RELAXED ENOUGH!")) {
+    first = "Relaxation done";
+    second = "D = Continue";
+  } else if (text.startsWith("1. GET BACK HOME")) {
+    first = "Return home";
+    second = "D when changed";
+
+  // Organizing and the paper life plan.
+  } else if (text.startsWith("DOES YOUR ROOM NEED")) {
+    first = "Tidy your room?";
+    second = "C=Yes D=No";
+  } else if (text.startsWith("1. START ORGANIZING")) {
+    first = "Tidy room now";
+    second = "D when started";
+  } else if (text.startsWith("GRAB YOUR MASTERPLAN")) {
+    first = "Have life plan?";
+    second = "D=Review C=Make";
+  } else if (text.startsWith("IS YOUR BIGGEST LIFE GOAL")) {
+    first = "Goal still true?";
+    second = "D=Yes C=Rewrite";
+  } else if (text.startsWith("DO YOUR HORIZONS")) {
+    first = "Edit time plan?";
+    second = "D=No C=Yes";
+  } else if (text.startsWith("IS THE HORIZON MARKED")) {
+    first = "Current stage?";
+    second = "D=Yes C=Done";
+  } else if (text.startsWith("IS THE CURRENT HORIZON'S MILESTONE")) {
+    first = "Key steps OK?";
+    second = "D=Yes C=Update";
+  } else if (text.startsWith("IS THE MILESTONE MARKED")) {
+    first = "Current step?";
+    second = "D=Yes C=Done";
+  } else if (text.startsWith("DO YOU HAVE A TASK LIST")) {
+    first = "Task list ready?";
+    second = "D=Yes C=Write";
+  } else if (text.startsWith("WRITE DONE!")) {
+    first = "Add DONE beside";
+    second = "Mark new; D=Done";
+  } else if (text.startsWith("PREPARE A PEN")) {
+    first = "Get pen + paper";
+    second = "D when ready";
+  } else if (text.startsWith("WRITE 'MASTERPLAN'")) {
+    first = "Write MASTERPLAN";
+    second = "D when finished";
+  } else if (text.startsWith("WRITE YOUR BIGGEST GOAL")) {
+    first = "Write main goal";
+    second = "D when finished";
+  } else if (text.startsWith("WRITE YOUR HORIZONS")) {
+    first = "List time stages";
+    second = "D when finished";
+  } else if (text.startsWith("MARK THE CURRENT HORIZON")) {
+    first = "Mark this stage";
+    second = "D when finished";
+  } else if (text.startsWith("WRITE OR UPDATE THE MILESTONES") || text.startsWith("WRITE THE MILESTONES")) {
+    first = "Write key steps";
+    second = "D when finished";
+  } else if (text.startsWith("MARK THE CURRENT MILESTONE")) {
+    first = "Mark this step";
+    second = "D when finished";
+  } else if (text.startsWith("WRITE THE TASK LIST") || text.startsWith("COMPILE THE TASK LIST")) {
+    first = "Write task list";
+    second = "D when finished";
+  } else if (text.startsWith("Well Done! Now you have a map")) {
+    first = "Plan is ready!";
+    second = "D = Continue";
+  } else if (text.startsWith("PUT A4 PAPER 1")) {
+    first = "Post goals + map";
+    second = "D when finished";
+  } else if (text.startsWith("PUT A4 PAPER 2")) {
+    first = "Post stage steps";
+    second = "D when finished";
+  } else if (text.startsWith("PUT A4 PAPER 3")) {
+    first = "Post task list";
+    second = "D when finished";
+
+  // Work sessions, breaks and meals.
+  } else if (text.startsWith("1. START WORKING")) {
+    first = "Start your work";
+    second = "D when you start";
+  } else if (text.startsWith("ORGANIZE FOR ") || text.startsWith("ORGANIZE FOR /")) {
+    first = "Tidy your room";
+    second = firstNumberIn(text) + " min remaining";
+  } else if (text.startsWith("WORK FOR ") || text.startsWith("WORK FOR /") || text.startsWith("1. WORK FOR")) {
+    first = "Focus on work";
+    second = firstNumberIn(text) + " min remaining";
+  } else if (text.startsWith("Well Done! Ok You've Worked Enough")) {
+    first = "Work is finished";
+    second = "Next: " + selectedActivity();
+  } else if (text.startsWith("TIME FOR '")) {
+    first = "Work is finished";
+    second = "Next: " + selectedActivity();
+  } else if (text.startsWith("POMO COMPLETE")) {
+    first = "Work block done";
+    second = "D = Start break";
+  } else if (text.startsWith("SESSION COMPLETE")) {
+    first = "Gym set finished";
+    second = "D = Start break";
+  } else if (text.startsWith("POMO BREAK !!!")) {
+    first = "Take a break";
+    second = firstNumberIn(text) + " min remaining";
+  } else if (text.startsWith("DO YOU WANT TO EAT LUNCH")) {
+    first = "Eat lunch now?";
+    second = "D=Yes C=No";
+  } else if (text.startsWith("ARE YOU HUNGRY")) {
+    first = "Hungry now?";
+    second = "D=Yes C=No";
+  } else if (text.startsWith("DO YOU HAVE FOOD OR MUST YOU COOK")) {
+    first = "Food ready?";
+    second = "C=I have D=Cook";
+  } else if (text.startsWith("PRESS D WHEN YOU STARTED DINNER")) {
+    first = "Start dinner now";
+    second = "D = Started";
+  } else if (text.startsWith("PRESS D WHEN YOU STARTED EATING")) {
+    first = "Start eating now";
+    second = "D = Started";
+  } else if (text.startsWith("COOKING LUNCH")) {
+    first = "Cook lunch";
+    second = mealProgressLine(text);
+  } else if (text.startsWith("EATING LUNCH")) {
+    first = "Eat lunch";
+    second = mealProgressLine(text);
+  } else if (text.startsWith("COOKING DINNER")) {
+    first = "Cook dinner";
+    second = mealProgressLine(text);
+  } else if (text.startsWith("EATING DINNER")) {
+    first = "Eat dinner";
+    second = mealProgressLine(text);
+
+  // Getting ready, gym/library and calls.
+  } else if (text.startsWith("ARE YOU HOME OR OUTSIDE")) {
+    first = "Are you at home?";
+    second = "D=Home C=Outside";
+  } else if (text.startsWith("ARE YOU WEARING YOUR GYM CLOTHES")) {
+    first = "Gym clothes on?";
+    second = "D=Yes C=Change";
+  } else if (text.startsWith("GO HOME, CHANGE INTO GYM SUIT")) {
+    first = "Change into gym";
+    second = "D when finished";
+  } else if (text.startsWith("GO TO BATH")) {
+    first = "Go to bathroom";
+    second = "D when finished";
+  } else if (text.startsWith("WEAR YOUR GYM SUIT")) {
+    first = "Put on gym suit";
+    second = "D when finished";
+  } else if (text.startsWith("WEAR YOUR FORMAL OUTFIT")) {
+    first = "Dress to go out";
+    second = "D when finished";
+  } else if (text.startsWith("GO TO GRASS PARK")) {
+    first = "Go to grass park";
+    second = "D on arrival";
+  } else if (text.startsWith("GO TO LIBRARY PARK")) {
+    first = "Go to library";
+    second = "D on arrival";
+  } else if (text.startsWith("WAIT TILL 4:30PM")) {
+    first = "Wait until 16:30";
+    int nowAt = text.indexOf("NOW: ");
+    second = nowAt >= 0 ? "Now: " + text.substring(nowAt + 5) : "Please wait";
+  } else if (text.startsWith("DO YOU WANT TO TALK WITH HER AGAIN")) {
+    first = "Call her again?";
+    second = "D=Yes C=No";
+  } else if (text.startsWith("DO YOU WANT TO TALK WITH HER TODAY")) {
+    first = "Call her today?";
+    second = "D=Yes C=No";
+  } else if (text.startsWith("TALK WITH HER FOR")) {
+    first = "Phone call";
+    second = firstNumberIn(text) + " min remaining";
+  } else if (text.startsWith("CALL BREAK")) {
+    first = "Call break";
+    second = "D=end call; wait";
+  } else if (text.startsWith("END THE CALL NOW")) {
+    first = "End the call now";
+    second = "D stops alarm";
+  } else if (text.startsWith("GET INSIDE THE")) {
+    first = selectedActivity() == "GYM" ? "Enter the gym" : "Enter library";
+    second = "D when you start";
+  } else if (text.startsWith("WORKOUT")) {
+    first = "Do your workout";
+    second = firstNumberIn(text) + " min remaining";
+  } else if (text.startsWith("READING")) {
+    first = "Read your book";
+    second = firstNumberIn(text) + " min remaining";
+  } else if (text.startsWith("DO YOU WANT TO CONTINUE")) {
+    first = "Another session?";
+    second = "D=Yes C=No";
+  } else if (text.startsWith("GO BACK HOME / CHANGE YOUR CLOTHES")) {
+    first = "Go home, change";
+    second = "D when finished";
+
+  // Evening and sleep routine.
+  } else if (text.startsWith("GO HOME. PRESS D WHEN HOME")) {
+    first = "Go home now";
+    second = "D when home";
+  } else if (text.startsWith("CAN YOU PRAY TONIGHT")) {
+    first = "Can you pray?";
+    second = "D=Pray C=Ghusl";
+  } else if (text.startsWith("POWER OFF YOUR PC")) {
+    first = "Shut down PC";
+    second = "D when finished";
+  } else if (text.startsWith("DRINK AT LEAST HALF")) {
+    first = "Drink water";
+    second = "Rinse + brush; D";
+  } else if (text.startsWith("GO PEE")) {
+    first = "Use the bathroom";
+    second = "D when finished";
+  } else if (text.startsWith("MAKE YOUR BED")) {
+    first = "Make your bed";
+    second = "D when finished";
+  } else if (text.startsWith("PUT THIS DEVICE")) {
+    first = "Plug in device";
+    second = "D when finished";
+  } else if (text.startsWith("TURN OFF THE LAMPS")) {
+    first = "Turn off lights";
+    second = "D when finished";
+  } else if (text.startsWith("WAIT ") && text.indexOf("PRAY BEFORE SLEEP") >= 0) {
+    first = "Wait for prayer";
+    second = "Prayer in " + firstNumberIn(text) + " min";
+  } else {
+    // Unknown messages are word-wrapped rather than cut in the middle of a word.
+    String compact = text;
+    compact.replace("PRESS D WHEN DONE", "D when finished");
+    compact.replace("PRESS D WHEN READY", "D when ready");
+    compact.replace("PRESS D WHEN STARTED", "D when started");
+    compact.replace("PRESS D FOR YES, C FOR NO", "D=Yes C=No");
+    compact.replace("PRESS C FOR YES, D FOR NO", "C=Yes D=No");
+    compact.replace("MINUTES", "min");
+    compact.replace("MINS", "min");
+    int split = compact.lastIndexOf(' ', 16);
+    if (compact.length() <= 16) {
+      first = compact;
+      second = "";
+    } else {
+      if (split < 1) split = 16;
+      first = compact.substring(0, split);
+      String remainder = compact.substring(split);
+      remainder.trim();
+      second = remainder;
+      if (second.length() > 16) second = second.substring(0, 15) + "~";
+    }
+  }
+}
+
+void showMessage(const String &text) {
+  currentMessage = text;
+  String first, second;
+  makeCompactDisplay(text, first, second);
+  setLcdRows(first, second);
+  if (uartScreenTrace) Serial.printf("[LCD] %s\n", text.c_str());
+}
+
+void refreshDisplayIfNeeded() {
+  if (displayDirty) renderLcd();
+}
+
+String timerText(uint32_t seconds) {
+  if (seconds >= 3600) {
+    uint32_t hours = seconds / 3600;
+    uint32_t minutes = (seconds % 3600) / 60;
+    return String(hours) + "h" + twoDigits(minutes) + "m LEFT";
+  }
+  uint32_t minutes = seconds / 60;
+  uint32_t remainder = seconds % 60;
+  return twoDigits(minutes) + ":" + twoDigits(remainder) + " LEFT";
+}
+
+void showRemaining(const String &label, uint32_t secondsRemaining, uint16_t recommended = 0) {
+  String title = label;
+  if (title == "WORK FOR") title = "Focus on work";
+  else if (title == "ORGANIZE") title = "Tidy your room";
+  else if (title == "POMO BREAK") title = "Take a break";
+  else if (title == "TALK WITH HER FOR" || title == "TALK WITH HER") title = "Phone call";
+  else if (title == "CALL BREAK") title = "Call break";
+  else if (title == "WORKOUT") title = "Do your workout";
+  else if (title == "READING") title = "Read your book";
+  else if (title == "RELAX FOR") title = "Relax outside";
+  else if (title == "COOKING LUNCH") title = "Cook lunch";
+  else if (title == "EATING LUNCH") title = "Eat lunch";
+  else if (title == "COOKING DINNER") title = "Cook dinner";
+  else if (title == "EATING DINNER") title = "Eat dinner";
+
+  String second;
+  if (label == "CALL BREAK") {
+    second = "D=end " + twoDigits(secondsRemaining / 60) + ":" + twoDigits(secondsRemaining % 60);
+  } else if (recommended > 0) {
+    second = String(secondsRemaining / 60) + "m / " + String(recommended) + "m goal";
+  } else {
+    second = "Time left " + twoDigits(secondsRemaining / 60) + ":" + twoDigits(secondsRemaining % 60);
+  }
+  currentMessage = title + " / " + second;
+  setLcdRows(title, second);
+}
+
+// -----------------------------------------------------------------------------
+// Persistence
+// Writes happen at state transitions / activity checkpoints, never every second.
+// The last saved timestamp is updated only when a state checkpoint is saved.
+// -----------------------------------------------------------------------------
+void saveProgress() {
+  saved.reserved[0] = static_cast<uint8_t>(workContext);
+  saved.reserved[1] = static_cast<uint8_t>(afterPomodoroBreak);
+  saved.reserved[2] = currentPrayerIndex;
+  saved.reserved[3] = prayerScanIndex;
+  saved.reserved[4] = static_cast<uint8_t>(prayerReturnState);
+  saved.reserved[5] = (inFlowB ? 0x01 : 0x00) | (prayerCheckActive ? 0x02 : 0x00);
+  saved.magic = Config::STATE_MAGIC;
+  saved.version = Config::STATE_VERSION;
+  saved.state = static_cast<uint16_t>(state);
+  if (!debugSessionActive) saved.lastSavedEpoch = static_cast<uint32_t>(time(nullptr));
+  saved.location = static_cast<uint8_t>(locationState);
+  if (!debugSessionActive) preferences.putBytes("day", &saved, sizeof(saved));
+}
+
+void resetDailyState(int32_t dateKey) {
+  memset(&saved, 0, sizeof(saved));
+  saved.magic = Config::STATE_MAGIC;
+  saved.version = Config::STATE_VERSION;
+  saved.dateKey = static_cast<uint32_t>(dateKey);
+  saved.state = static_cast<uint16_t>(State::SLEEP_SCREEN);
+  saved.nextD = static_cast<uint16_t>(State::SLEEP_SCREEN);
+  saved.nextC = static_cast<uint16_t>(State::SLEEP_SCREEN);
+  saved.location = static_cast<uint8_t>(Location::HOME);
+
+  state = State::SLEEP_SCREEN;
+  timerMode = TimerMode::NONE;
+  timerStartMs = 0;
+  timerDurationMs = 0;
+  timerLastRenderedMinute = UINT32_MAX;
+  locationState = Location::HOME;
+  workContext = WorkContext::NORMAL_WORK;
+  afterPomodoroBreak = State::WORK_START;
+  prayerReturnState = State::SLEEP_SCREEN;
+  currentPrayerIndex = 0;
+  prayerScanIndex = 0;
+  wakeAlarmStage = 0;
+  masterBuildIndex = 0;
+  sleepStepIndex = 0;
+  mealContext = MealContext::NONE;
+  inFlowB = false;
+  prayerCheckActive = false;
+  eveningPrayerAllowed = false;
+  wakeAlarmActive = false;
+  startWindowCountdown = false;
+  pendingEveningResume = false;
+  pendingEveningResumeTarget = State::DINNER_ASK;
+  callEndedDuringBreak = false;
+  callWasForcedToStop = false;
+  relaxWillSkipHome = false;
+  wakeClothesAreGymSuit = false;
+  relaxEndEpoch = 0;
+  gateEpoch = 0;
+  alarmBeepIndex = 0;
+  speakerStop();
+  wakeLight(false);
+  showMessage("SLEEP TILL FAJR / REMAINING: --h--m");
+  lastTimerDisplayMs = millis();
+  saveProgress();
+}
+
+bool loadProgress() {
+  size_t size = preferences.getBytesLength("day");
+  if (size != sizeof(saved)) return false;
+  if (preferences.getBytes("day", &saved, sizeof(saved)) != sizeof(saved)) return false;
+  if (saved.magic != Config::STATE_MAGIC || saved.version != Config::STATE_VERSION) return false;
+  state = static_cast<State>(saved.state);
+  locationState = static_cast<Location>(saved.location);
+  workContext = static_cast<WorkContext>(saved.reserved[0]);
+  afterPomodoroBreak = static_cast<State>(saved.reserved[1]);
+  currentPrayerIndex = saved.reserved[2];
+  prayerScanIndex = saved.reserved[3];
+  prayerReturnState = static_cast<State>(saved.reserved[4]);
+  inFlowB = (saved.reserved[5] & 0x01) != 0;
+  prayerCheckActive = (saved.reserved[5] & 0x02) != 0;
+  return true;
+}
+
+bool hasAnyProgress() {
+  return saved.flags != 0 || saved.prayerDone != 0 || saved.callsDone != 0 || saved.workSessionsDone != 0 ||
+         saved.lunchDecision != 0 || saved.dinnerDecision != 0;
+}
+
+void saveClockFallback() {
+  // Deliberately called only at a progress checkpoint, not periodically.
+  saveProgress();
+}
+
+// -----------------------------------------------------------------------------
+// Button handling
+// -----------------------------------------------------------------------------
+Button pollOneButton(ButtonDebouncer &button, Button id) {
+  bool reading = digitalRead(button.pin) == HIGH;
+  uint32_t now = millis();
+  if (reading != button.lastReadingHigh) {
+    button.lastReadingHigh = reading;
+    button.lastChangeMs = now;
+  }
+  if ((now - button.lastChangeMs) >= Config::BUTTON_DEBOUNCE_MS && reading != button.stableHigh) {
+    button.stableHigh = reading;
+    if (!button.stableHigh) return id;
+  }
+  return Button::NONE;
+}
+
+Button readButton() {
+  Button c = pollOneButton(buttonC, Button::C);
+  if (c != Button::NONE) return c;
+  return pollOneButton(buttonD, Button::D);
+}
+
+// -----------------------------------------------------------------------------
+// State-machine declarations
+// -----------------------------------------------------------------------------
+String stateName(State s);
+void finalPrayerWait(bool saveCheckpoint = true);
+void timerExpired();
+void renderTimerForState(uint32_t secondsLeft);
+void renderStopwatchForState(uint32_t secondsElapsed);
+void beginFlowBFromOutside();
+bool todayIsGymDay();
+bool isFlowBState(State s);
+void enterState(State next);
+void transition(State next);
+void beginFlowA();
+void beginFlowB();
+void beginFlowC();
+void beginSelectedFlow();
+void startPrayerCheck(State continuation);
+void continuePrayerCheck();
+void startRelaxation();
+void afterRelaxation();
+void startOrganizeQuestion();
+void startMasterplan();
+void startWorkPrecheck();
+void startWorkPomodoro();
+void workOver();
+void startGymLibrary();
+void startGateWait();
+void startCallTimer(bool countCall = true);
+void startGymTimer();
+void startEvening();
+void startDinnerFlow();
+void startSleepRoutine();
+void finishSleep();
+void serviceUartConsole();
+void startMealTimer(State timerState, const String &label);
+void updateTimer();
+void handleButton(Button button);
+void wakeAlarmStart();
+void stopAllAlarmOutputs();
+
+void transition(State next) {
+  state = next;
+  saved.state = static_cast<uint16_t>(next);
+  enterState(next);
+}
+
+void prompt(State id, const String &message, State onD, State onC) {
+  state = id;
+  saved.state = static_cast<uint16_t>(id);
+  saved.nextD = static_cast<uint16_t>(onD);
+  saved.nextC = static_cast<uint16_t>(onC);
+  saveProgress();
+  showMessage(message);
+}
+
+void setLocation(Location location) {
+  locationState = location;
+  saved.location = static_cast<uint8_t>(location);
+  saveProgress();
+}
+
+bool flagSet(ProgressFlag flag) { return (saved.flags & static_cast<uint32_t>(flag)) != 0; }
+void setFlag(ProgressFlag flag) { saved.flags |= static_cast<uint32_t>(flag); saveProgress(); }
+
+// -----------------------------------------------------------------------------
+// Timers and alarms
+// -----------------------------------------------------------------------------
+void startCountdown(State timerState, uint32_t durationSeconds, const String &label) {
+  state = timerState;
+  saved.state = static_cast<uint16_t>(timerState);
+  timerMode = TimerMode::COUNTDOWN;
+  timerStartMs = millis();
+  timerDurationMs = durationSeconds * 1000UL;
+  timerLastRenderedMinute = UINT32_MAX;
+  saved.nextC = static_cast<uint16_t>(timerState);
+  switch (timerState) {
+    case State::RELAX_TIMER: saved.nextD = static_cast<uint16_t>(State::RELAX_ALARM); break;
+    case State::POMO_TIMER: saved.nextD = static_cast<uint16_t>(State::POMO_ALARM); break;
+    case State::POMO_BREAK: saved.nextD = static_cast<uint16_t>(afterPomodoroBreak); break;
+    case State::CALL_TIMER: saved.nextD = static_cast<uint16_t>(State::CALL_BREAK); break;
+    case State::CALL_BREAK: saved.nextD = static_cast<uint16_t>(callEndedDuringBreak ? State::VENUE_START : State::CALL_ALARM); break;
+    case State::GYM_TIMER: saved.nextD = static_cast<uint16_t>(State::GYM_ALARM); break;
+    case State::GYM_BREAK: saved.nextD = static_cast<uint16_t>(State::GYM_CONTINUE); break;
+    default: saved.nextD = static_cast<uint16_t>(timerState); break;
+  }
+  saveProgress();
+  showRemaining(label, durationSeconds);
+}
+
+void startStopwatch(State timerState, const String &label, uint16_t recommended) {
+  state = timerState;
+  saved.state = static_cast<uint16_t>(timerState);
+  timerMode = TimerMode::COUNT_UP;
+  timerStartMs = millis();
+  timerDurationMs = static_cast<uint32_t>(recommended) * 60UL * 1000UL;
+  timerLastRenderedMinute = UINT32_MAX;
+  if (timerState == State::LUNCH_COOK) saved.nextD = static_cast<uint16_t>(State::LUNCH_START_EAT);
+  else if (timerState == State::LUNCH_EAT) saved.nextD = static_cast<uint16_t>(State::PRAYER_PROMPT);
+  else if (timerState == State::DINNER_COOK) saved.nextD = static_cast<uint16_t>(State::DINNER_START_EAT);
+  else if (timerState == State::DINNER_EAT) saved.nextD = static_cast<uint16_t>(State::SLEEP_STEP_1);
+  saved.nextC = static_cast<uint16_t>(timerState);
+  saveProgress();
+  showRemaining(label, 0, recommended);
+}
+
+void runAlarmPattern() {
+  uint32_t now = millis();
+  if (now - alarmPatternMs < 170) return;
+  alarmPatternMs = now;
+  // Four short tones, then a short pause; repeat until D.
+  static const uint16_t pattern[] = {1050, 0, 1050, 0, 1050, 0, 1050, 0, 0, 0};
+  uint16_t hz = pattern[alarmBeepIndex];
+  if (hz) speakerTone(hz); else speakerSilence();
+  alarmBeepIndex = (alarmBeepIndex + 1) % (sizeof(pattern) / sizeof(pattern[0]));
+}
+
+void startRepeatingAlarm() {
+  alarmBeepIndex = 0;
+  alarmPatternMs = millis() - 170;
+  speakerStop();
+}
+
+void stopAllAlarmOutputs() {
+  speakerStop();
+  wakeLight(false);
+  wakeAlarmActive = false;
+}
+
+void wakeAlarmStart() {
+  wakeAlarmActive = true;
+  wakeAlarmStage = 1;
+  audioPatternIndex = 0;
+  audioPatternStartMs = millis();
+  wakeStageStartMs = millis();
+  lastWakeBlinkMs = millis();
+  wakeBlinkOn = true;
+  wakeLight(false);
+  speakerStop();
+  showMessage("WAKEUP!!! / PRESS D WHEN DONE");
+  state = State::WAKE_ALARM;
+  saved.state = static_cast<uint16_t>(state);
+  saveProgress();
+}
+
+void updateWakeAlarm() {
+  if (!wakeAlarmActive) return;
+  uint32_t now = millis();
+  const uint32_t stageMs = Config::WAKE_STAGE_MINUTES * 60UL * 1000UL;
+  if (scaledElapsedMs(wakeStageStartMs) >= stageMs) {
+    ++wakeAlarmStage;
+    wakeStageStartMs = now;
+    if (wakeAlarmStage > 5) {
+      stopAllAlarmOutputs();
+      bootedBeforeFajr = false; // Failed wake-up: no immediate retrigger.
+      startWindowCountdown = false;
+      transition(State::START_PROMPT);
+      return;
+    }
+  }
+
+  if (wakeAlarmStage == 1) {
+    wakeLight(false);
+    speakerStop();
+  } else if (wakeAlarmStage == 2) {
+    wakeLight(true);
+    speakerStop();
+  } else if (wakeAlarmStage == 3) {
+    if (now - lastWakeBlinkMs >= 500) {
+      lastWakeBlinkMs = now;
+      wakeBlinkOn = !wakeBlinkOn;
+      wakeLight(wakeBlinkOn);
+    }
+    speakerStop();
+  } else if (wakeAlarmStage == 4) {
+    if (now - lastWakeBlinkMs >= 500) {
+      lastWakeBlinkMs = now;
+      wakeBlinkOn = !wakeBlinkOn;
+      wakeLight(wakeBlinkOn);
+    }
+    runAlarmPattern();
+  } else {
+    // There is no music file/player in the supplied hardware. This repeating
+    // multi-note melody is an audible temporary substitute over the AUX amp.
+    if (now - lastWakeBlinkMs >= 500) {
+      lastWakeBlinkMs = now;
+      wakeBlinkOn = !wakeBlinkOn;
+      wakeLight(wakeBlinkOn);
+    }
+    static const uint16_t notes[] = {523, 659, 784, 1047, 784, 659, 523, 784};
+    if (now - audioPatternStartMs >= 320) {
+      audioPatternStartMs = now;
+      speakerTone(notes[audioPatternIndex % (sizeof(notes) / sizeof(notes[0]))]);
+      ++audioPatternIndex;
+    }
+  }
+}
+
+void updateTimer() {
+  if (timerMode == TimerMode::NONE) return;
+  uint64_t elapsedMs = scaledElapsedMs(timerStartMs);
+  if (timerMode == TimerMode::COUNTDOWN) {
+    if (elapsedMs >= timerDurationMs) {
+      timerMode = TimerMode::NONE;
+      timerExpired();
+      return;
+    }
+    uint32_t secondsLeft = (timerDurationMs - elapsedMs + 999) / 1000;
+    uint32_t minutes = (secondsLeft + 59) / 60;
+    if (minutes != timerLastRenderedMinute) {
+      timerLastRenderedMinute = minutes;
+      lastTimerDisplayMs = millis();
+      timerDisplayDirty = true;
+      renderTimerForState(secondsLeft);
+    }
+  } else if (timerMode == TimerMode::COUNT_UP) {
+    uint32_t secondsElapsed = elapsedMs / 1000;
+    uint32_t minutes = secondsElapsed / 60;
+    if (minutes != timerLastRenderedMinute) {
+      timerLastRenderedMinute = minutes;
+      lastTimerDisplayMs = millis();
+      renderStopwatchForState(secondsElapsed);
+    }
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Prayer checks. Azan does not interrupt an active timer; this is called only
+// from explicit routine boundaries.
+// -----------------------------------------------------------------------------
+void startPrayerCheck(State continuation) {
+  prayerReturnState = continuation;
+  prayerCheckActive = true;
+  prayerScanIndex = 0;
+  if (locationState != Location::HOME || (inFlowB && !flagSet(PF_RETURNED_HOME_PM))) {
+    prayerCheckActive = false;
+    transition(continuation);
+    return;
+  }
+  if (!eveningPrayerAllowed && (state == State::EVENING_PRAY_QUESTION || state == State::DINNER_ASK ||
+      state == State::DINNER_FOOD || state == State::DINNER_COOK || state == State::DINNER_START_EAT ||
+      state == State::DINNER_EAT || state == State::SLEEP_STEP_1 || state == State::SLEEP_STEP_2 ||
+      state == State::SLEEP_STEP_3 || state == State::SLEEP_STEP_4 || state == State::SLEEP_STEP_5 ||
+      state == State::SLEEP_STEP_6 || state == State::FINAL_PRAYER_WAIT)) {
+    prayerCheckActive = false;
+    transition(continuation);
+    return;
+  }
+  continuePrayerCheck();
+}
+
+void continuePrayerCheck() {
+  PrayerDay day{};
+  tm local{};
+  if (!getLocalTimeSafe(local) || !prayerTimes.find(makeDateKey(local), day)) {
+    prayerCheckActive = false;
+    transition(prayerReturnState);
+    return;
+  }
+  uint16_t minuteNow = currentMinuteOfDay(local);
+  while (prayerScanIndex < 3) {
+    uint8_t index = prayerScanIndex;
+    if (!(saved.prayerDone & (1U << index)) && prayerArrived(index, day, minuteNow)) {
+      currentPrayerIndex = index;
+      prompt(State::PRAYER_PROMPT, prayerMessage(index), State::PRAYER_PROMPT, State::PRAYER_PROMPT);
+      return;
+    }
+    ++prayerScanIndex;
+  }
+  prayerCheckActive = false;
+  transition(prayerReturnState);
+}
+
+void afterPrayerDone() {
+  saved.prayerDone |= static_cast<uint8_t>(1U << currentPrayerIndex);
+  saveProgress();
+  ++prayerScanIndex;
+
+  // Lunch is offered immediately after Dhuhr+Asr, if at least 25 minutes remain.
+  tm local{};
+  if (currentPrayerIndex == 1 && saved.lunchDecision == 0 && getLocalTimeSafe(local)) {
+    uint16_t minuteNow = currentMinuteOfDay(local);
+    if (secondsSinceLocalMidnight(local) + Config::MEAL_RECOMMENDED_MINUTES * 60UL <= Config::WORK_CUTOFF * 60UL) {
+      prompt(State::LUNCH_ASK, "DO YOU WANT TO EAT LUNCH? PRESS D FOR YES, C FOR NO",
+             State::LUNCH_FOOD, State::PRAYER_PROMPT);
+      return;
+    }
+  }
+  continuePrayerCheck();
+}
+
+// -----------------------------------------------------------------------------
+// Flow helpers
+// -----------------------------------------------------------------------------
+void beginFlowA() {
+  inFlowB = false;
+  eveningPrayerAllowed = true;
+  saved.flags |= PF_DAY_STARTED;
+  saveProgress();
+  if (!flagSet(PF_WAKE_COMPLETE)) {
+    transition(State::SHOWER);
+  } else if (!flagSet(PF_RELAX_COMPLETE)) {
+    startRelaxation();
+  } else if (!flagSet(PF_RETURNED_HOME_AM) && !flagSet(PF_GYMLIB_COMPLETE)) {
+    afterRelaxation();
+  } else if (flagSet(PF_GYMLIB_COMPLETE)) {
+    startEvening();
+  } else if (flagSet(PF_WORK_OVER)) {
+    startGymLibrary();
+  } else if (!flagSet(PF_ORGANIZE_COMPLETE)) {
+    startPrayerCheck(State::ORG_QUESTION);
+  } else if (!flagSet(PF_MASTER_COMPLETE)) {
+    startMasterplan();
+  } else {
+    startWorkPrecheck();
+  }
+}
+
+void beginFlowB() {
+  inFlowB = true;
+  eveningPrayerAllowed = true;
+  saved.flags |= PF_DAY_STARTED;
+  saveProgress();
+  if (flagSet(PF_GYMLIB_COMPLETE)) { startEvening(); return; }
+  prompt(State::FLOWB_HOME_OUTSIDE,
+         "ARE YOU HOME OR OUTSIDE? PRESS D FOR HOME, C FOR OUTSIDE",
+         State::PREP_BATH, State::FLOWB_GYM_CLOTHES);
+}
+
+void showEveningResumeQuestion(State target) {
+  inFlowB = false;
+  pendingEveningResume = true;
+  pendingEveningResumeTarget = target;
+  eveningPrayerAllowed = false;
+  transition(State::EVENING_PRAY_QUESTION);
+  saved.nextD = static_cast<uint16_t>(target);
+  saved.nextC = static_cast<uint16_t>(target);
+  saveProgress();
+}
+
+void beginFlowC() {
+  pendingEveningResume = false;
+  pendingEveningResumeTarget = State::DINNER_ASK;
+  inFlowB = false;
+  eveningPrayerAllowed = false;
+  saved.flags |= PF_DAY_STARTED;
+  saveProgress();
+  if (locationState == Location::OUTSIDE) {
+    prompt(State::EVENING_HOME, "GO HOME. PRESS D WHEN HOME", State::EVENING_PRAY_QUESTION,
+           State::EVENING_HOME);
+  } else {
+    transition(State::EVENING_PRAY_QUESTION);
+  }
+}
+
+void beginSelectedFlow() {
+  startWindowCountdown = false;
+  tm local{};
+  if (!getLocalTimeSafe(local)) {
+    showMessage("TIME NOT SET / CONNECT WIFI OR CHECK CLOCK");
+    return;
+  }
+  uint16_t minuteNow = currentMinuteOfDay(local);
+  // The source specification overlaps exactly 16:20. Deterministic choice:
+  // Flow B starts at 16:20; this threshold is centralized in config.h.
+  if (minuteNow >= Config::FLOW_C_START) beginFlowC();
+  else if (minuteNow >= Config::FLOW_B_START) beginFlowB();
+  else beginFlowA();
+}
+
+void beginFlowAAfterBootResume() {
+  // Re-enter Flow A using the durable stage flags, which skip completed stages.
+  beginFlowA();
+}
+
+void beginFlowBFromOutside() {
+  if (todayIsGymDay()) {
+    prompt(State::FLOWB_GYM_CLOTHES,
+           "ARE YOU WEARING YOUR GYM CLOTHES? PRESS D FOR YES, C FOR NO",
+           State::GO_PARK, State::FLOWB_CHANGE_GYM);
+  } else {
+    transition(State::GO_PARK);
+  }
+}
+
+void startRelaxation() {
+  tm local{};
+  if (!getLocalTimeSafe(local)) { afterRelaxation(); return; }
+  time_t now = nowEpoch();
+  time_t cutoff = now - secondsSinceLocalMidnight(local) + Config::RELAXATION_CUTOFF * 60UL;
+  if (now >= cutoff) {
+    setFlag(PF_RELAX_COMPLETE);
+    afterRelaxation();
+    return;
+  }
+  uint32_t duration = Config::RELAXATION_MINUTES * 60UL;
+  uint32_t available = static_cast<uint32_t>(cutoff - now);
+  if (duration > available) duration = available;
+  relaxEndEpoch = now + duration;
+  startCountdown(State::RELAX_TIMER, duration, "RELAX FOR");
+  showMessage("RELAX FOR " + String((duration + 59) / 60) + " MINS / REMAINING " +
+              String((duration + 59) / 60) + "m");
+}
+
+void afterRelaxation() {
+  setFlag(PF_RELAX_COMPLETE);
+  tm local{};
+  if (!getLocalTimeSafe(local)) { startGymLibrary(); return; }
+  bool enoughForHomeTrip = secondsSinceLocalMidnight(local) + Config::HOME_TRIP_MINUTES * 60UL <= Config::WORK_CUTOFF * 60UL;
+  if (enoughForHomeTrip) {
+    locationState = Location::OUTSIDE;
+    prompt(State::RETURN_HOME_AFTER_RELAX,
+           "1. GET BACK HOME 2. CHANGE CLOTHES / PRESS D WHEN DONE",
+           State::ORG_QUESTION, State::RETURN_HOME_AFTER_RELAX);
+  } else {
+    relaxWillSkipHome = true;
+    locationState = Location::OUTSIDE;
+    saveProgress();
+    startGymLibrary();
+  }
+}
+
+void startOrganizeQuestion() {
+  if (locationState != Location::HOME) {
+    startGymLibrary();
+    return;
+  }
+  startPrayerCheck(State::ORG_QUESTION);
+}
+
+void startMasterplan() {
+  if (flagSet(PF_MASTER_COMPLETE)) { startWorkPrecheck(); return; }
+  startPrayerCheck(State::MASTER_ENTRY);
+}
+
+void startWorkPrecheck() {
+  if (flagSet(PF_WORK_OVER)) { startGymLibrary(); return; }
+  startPrayerCheck(State::WORK_START);
+}
+
+void startWorkPomodoro() {
+  if (!workCanFit(Config::POMODORO_MINUTES)) {
+    workOver();
+    return;
+  }
+  State timerState = State::POMO_TIMER;
+  startCountdown(timerState, Config::POMODORO_MINUTES * 60UL,
+                 workContext == WorkContext::ORGANIZE ? "ORGANIZE" : "WORK FOR");
+  if (workContext == WorkContext::ORGANIZE) {
+    showMessage("ORGANIZE FOR / " + String(Config::POMODORO_MINUTES) + "m - POMO RUNNING");
+  } else {
+    showMessage("WORK FOR / " + String(Config::POMODORO_MINUTES) + "m - POMO RUNNING");
+  }
+}
+
+void workOver() {
+  timerMode = TimerMode::NONE;
+  setFlag(PF_WORK_OVER);
+  if (saved.workSessionsDone > 0) {
+    showMessage("Well Done! Ok You've Worked Enough For Today! Your next activity is '" +
+                selectedActivity() + "'");
+  } else {
+    showMessage("TIME FOR '" + selectedActivity() + "'");
+  }
+  state = State::WORK_PRECHECK;
+  saved.state = static_cast<uint16_t>(state);
+  saveProgress();
+  // Keep the work-over message visible briefly, then enter the outing routine.
+  timerMode = TimerMode::CLOCK_WAIT;
+  timerStartMs = millis();
+  timerDurationMs = 3500;
+}
+
+void startGymLibrary() {
+  timerMode = TimerMode::NONE;
+  if (flagSet(PF_GYMLIB_COMPLETE)) { startEvening(); return; }
+  if (locationState == Location::HOME) {
+    if (!inFlowB) startPrayerCheck(State::PREP_BATH);
+    else transition(State::PREP_BATH);
+  } else {
+    transition(State::GO_PARK);
+  }
+}
+
+void startGateWait() {
+  tm local{};
+  if (!getLocalTimeSafe(local)) { showMessage("TIME NOT SET / WAITING FOR CLOCK"); return; }
+  time_t now = nowEpoch();
+  uint16_t minuteNow = currentMinuteOfDay(local);
+  if (minuteNow >= Config::GYM_GATE) {
+    prompt(State::CALL_ASK, "DO YOU WANT TO TALK WITH HER TODAY? PRESS D FOR YES, C FOR NO",
+           State::CALL_TIMER, State::VENUE_START);
+  } else {
+    uint16_t remaining = Config::GYM_GATE - minuteNow;
+    gateEpoch = now + remaining * 60UL - local.tm_sec;
+    state = State::WAIT_GATE;
+    saved.state = static_cast<uint16_t>(state);
+    saveProgress();
+    showMessage("WAIT TILL 4:30PM / NOW: " + formatClock(minuteNow));
+  }
+}
+
+void startCallTimer(bool countCall) {
+  if (countCall) {
+    if (saved.callsDone >= Config::CALL_LIMIT) { transition(State::VENUE_START); return; }
+    ++saved.callsDone;
+    callEndedDuringBreak = false;
+    callWasForcedToStop = false;
+    saveProgress();
+  }
+  startCountdown(State::CALL_TIMER, Config::CALL_MINUTES * 60UL, "TALK WITH HER FOR");
+}
+
+void startGymTimer() {
+  startCountdown(State::GYM_TIMER, Config::POMODORO_MINUTES * 60UL,
+                 todayIsGymDay()
+                   ? "WORKOUT" : "READING");
+}
+
+void startEvening() {
+  pendingEveningResume = false;
+  pendingEveningResumeTarget = State::DINNER_ASK;
+  locationState = Location::HOME;
+  saved.location = static_cast<uint8_t>(Location::HOME);
+  saveProgress();
+  transition(State::EVENING_PRAY_QUESTION);
+}
+
+void startDinnerFlow() {
+  if (saved.dinnerEaten || saved.dinnerDecision == 1) {
+    startPrayerCheck(State::SLEEP_STEP_1);
+    return;
+  }
+  if (saved.dinnerDecision == 2) {
+    transition(State::DINNER_FOOD);
+    return;
+  }
+  prompt(State::DINNER_ASK, "ARE YOU HUNGRY? PRESS D FOR YES, C FOR NO",
+         State::DINNER_FOOD, State::SLEEP_STEP_1);
+}
+
+void startSleepRoutine() {
+  sleepStepIndex = 0;
+  transition(State::SLEEP_STEP_1);
+}
+
+void finishSleep() {
+  setFlag(PF_SLEEP_COMPLETE);
+  transition(State::DONE_SLEEP);
+}
+
+void startMealTimer(State timerState, const String &label) {
+  startStopwatch(timerState, label, Config::MEAL_RECOMMENDED_MINUTES);
+}
+
+// -----------------------------------------------------------------------------
+// Entry actions for each state
+// -----------------------------------------------------------------------------
+void enterState(State next) {
+  switch (next) {
+    case State::SLEEP_SCREEN:
+      timerMode = TimerMode::NONE;
+      stopAllAlarmOutputs();
+      showMessage("SLEEP TILL FAJR / REMAINING: --h--m");
+      break;
+    case State::START_PROMPT: {
+      timerMode = TimerMode::NONE;
+      showMessage("PRESS D TO START YOUR DAY");
+      break;
+    }
+    case State::RESUME_PROMPT:
+      prompt(State::RESUME_PROMPT,
+             "YOUR DAY IS IN PROGRESS. PRESS D TO CONTINUE, PRESS C FOR A FRESH START",
+             State::RESUME_STEP, State::START_PROMPT);
+      break;
+    case State::RESUME_STEP: {
+      String stepName = stateName(static_cast<State>(saved.interruptedState));
+      prompt(State::RESUME_STEP,
+             "POWER WAS LOST DURING: " + stepName + ". DID YOU FINISH IT? PRESS D FOR YES, C TO REPEAT IT",
+             State::START_PROMPT, State::START_PROMPT);
+      break;
+    }
+    case State::SHOWER:
+      prompt(State::SHOWER, "SHOWER / COME BACK / GET DRY / PRESS D WHEN DONE",
+             State::GET_READY, State::SHOWER);
+      break;
+    case State::GET_READY: {
+      tm local{};
+      uint32_t predictedEndSeconds = static_cast<uint32_t>(Config::RELAXATION_CUTOFF) * 60UL;
+      if (getLocalTimeSafe(local)) {
+        uint32_t afterNinetyMinutes = secondsSinceLocalMidnight(local) +
+                                      static_cast<uint32_t>(Config::RELAXATION_MINUTES) * 60UL;
+        predictedEndSeconds = std::min<uint32_t>(predictedEndSeconds, afterNinetyMinutes);
+      }
+      uint32_t lastHomeTripStart = static_cast<uint32_t>(Config::WORK_CUTOFF - Config::HOME_TRIP_MINUTES) * 60UL;
+      relaxWillSkipHome = predictedEndSeconds > lastHomeTripStart;
+      tm today{};
+      wakeClothesAreGymSuit = getLocalTimeSafe(today) && isGymDay(today) && relaxWillSkipHome;
+      String first = wakeClothesAreGymSuit ? "WEAR YOUR GYM SUIT" : "WEAR OUTSIDE CLOTHES";
+      prompt(State::GET_READY,
+             "1. " + first + " 2. GO TO BATH 3. GET WUDU / PRESS D WHEN READY",
+             State::WAIT_FAJR, State::GET_READY);
+      break;
+    }
+    case State::WAIT_FAJR: {
+      PrayerDay day{};
+      tm local{};
+      if (!getLocalTimeSafe(local) || !prayerTimes.find(makeDateKey(local), day)) {
+        showMessage("NO PRAYER DATA / CHECK YEARLY CSV");
+        break;
+      }
+      uint16_t nowMinute = currentMinuteOfDay(local);
+      if (nowMinute >= day.fajrMinute) {
+        transition(State::FAJR_PRAYER);
+      } else {
+        uint16_t remaining = day.fajrMinute - nowMinute;
+        showMessage("WAIT " + String(remaining) + "M FOR FAJR AZAN / " + formatClock(day.fajrMinute));
+      }
+      break;
+    }
+    case State::FAJR_PRAYER:
+      prompt(State::FAJR_PRAYER, "DO FAJR PRAYER / PRESS D WHEN DONE",
+             State::GYM_CLOTHES_RECHECK, State::FAJR_PRAYER);
+      break;
+    case State::GYM_CLOTHES_RECHECK: {
+      tm local{};
+      if (getLocalTimeSafe(local) && isGymDay(local)) {
+        uint32_t afterNinetyMinutes = secondsSinceLocalMidnight(local) +
+                                      static_cast<uint32_t>(Config::RELAXATION_MINUTES) * 60UL;
+        uint32_t endSeconds = std::min<uint32_t>(
+          static_cast<uint32_t>(Config::RELAXATION_CUTOFF) * 60UL, afterNinetyMinutes);
+        uint32_t lastHomeTripStart = static_cast<uint32_t>(Config::WORK_CUTOFF - Config::HOME_TRIP_MINUTES) * 60UL;
+        bool noHome = endSeconds > lastHomeTripStart;
+        if (noHome && !wakeClothesAreGymSuit) {
+          prompt(State::GYM_CLOTHES_RECHECK,
+                 "CHANGE INTO YOUR GYM SUIT NOW. YOU WILL NOT COME BACK HOME BEFORE THE GYM. PRESS D WHEN DONE",
+                 State::GO_NATURE, State::GYM_CLOTHES_RECHECK);
+          break;
+        }
+      }
+      transition(State::GO_NATURE);
+      break;
+    }
+    case State::GO_NATURE:
+      prompt(State::GO_NATURE,
+             "GO TO NATURE: 1. PUT ON YOUR SHOES 2. GO TO A GRASSY PLACE / PRESS D ONLY WHEN YOUR SHOES TOUCH THE GRASS",
+             State::RELAX_TIMER, State::GO_NATURE);
+      break;
+    case State::RELAX_TIMER:
+      startRelaxation();
+      break;
+    case State::RELAX_ALARM:
+      startRepeatingAlarm();
+      showMessage("RELAXED ENOUGH! / PRESS D TO SILENCE THIS ALARM AND CONTINUE");
+      break;
+    case State::RETURN_HOME_AFTER_RELAX:
+      prompt(State::RETURN_HOME_AFTER_RELAX,
+             "1. GET BACK HOME 2. CHANGE CLOTHES / PRESS D WHEN DONE",
+             State::ORG_QUESTION, State::RETURN_HOME_AFTER_RELAX);
+      break;
+    case State::ORG_QUESTION:
+      prompt(State::ORG_QUESTION, "DOES YOUR ROOM NEED ORGANIZATION? PRESS C FOR YES, D FOR NO",
+             State::MASTER_ENTRY, State::ORG_START);
+      break;
+    case State::ORG_START:
+      if (!workCanFit(Config::POMODORO_MINUTES)) { workOver(); break; }
+      prompt(State::ORG_START, "1. START ORGANIZING 2. YOUR ROOM / PRESS D WHEN STARTED",
+             State::POMO_TIMER, State::ORG_START);
+      break;
+    case State::MASTER_ENTRY:
+      prompt(State::MASTER_ENTRY, "GRAB YOUR MASTERPLAN AND PRESS D. IF YOU DIDN'T MAKE IT OR LOST IT, PRESS C",
+             State::MASTER_REVIEW_GOAL, State::MASTER_BUILD_0);
+      break;
+    case State::MASTER_REVIEW_GOAL:
+      prompt(State::MASTER_REVIEW_GOAL, "IS YOUR BIGGEST LIFE GOAL STILL YOUR GOAL? PRESS D YES, C NO",
+             State::MASTER_REVIEW_HORIZONS, State::MASTER_BUILD_0);
+      break;
+    case State::MASTER_REVIEW_HORIZONS:
+      prompt(State::MASTER_REVIEW_HORIZONS, "DO YOUR HORIZONS NEED TO CHANGE? PRESS D NO, C YES",
+             State::MASTER_REVIEW_HORIZON_CURRENT, State::MASTER_BUILD_0);
+      break;
+    case State::MASTER_REVIEW_HORIZON_CURRENT:
+      prompt(State::MASTER_REVIEW_HORIZON_CURRENT, "IS THE HORIZON MARKED WITH A LINE STILL CURRENT? PRESS D YES, C IT IS DONE",
+             State::MASTER_MILESTONES, State::MASTER_MARK_HORIZON_DONE);
+      break;
+    case State::MASTER_MARK_HORIZON_DONE:
+      prompt(State::MASTER_MARK_HORIZON_DONE, "WRITE DONE! BESIDE IT. DO NOT CROSS IT OUT. MARK THE NEW CURRENT HORIZON. PRESS D WHEN DONE",
+             State::MASTER_MILESTONES, State::MASTER_MARK_HORIZON_DONE);
+      break;
+    case State::MASTER_MILESTONES:
+      prompt(State::MASTER_MILESTONES, "IS THE CURRENT HORIZON'S MILESTONE LIST UP TO DATE? PRESS D YES, C NO",
+             State::MASTER_REVIEW_MILESTONE_CURRENT, State::MASTER_WRITE_MILESTONES);
+      break;
+    case State::MASTER_WRITE_MILESTONES:
+      prompt(State::MASTER_WRITE_MILESTONES, "WRITE OR UPDATE THE MILESTONES FOR THIS HORIZON. PRESS D WHEN DONE",
+             State::MASTER_REVIEW_MILESTONE_CURRENT, State::MASTER_WRITE_MILESTONES);
+      break;
+    case State::MASTER_REVIEW_MILESTONE_CURRENT:
+      prompt(State::MASTER_REVIEW_MILESTONE_CURRENT, "IS THE MILESTONE MARKED WITH A LINE STILL CURRENT? PRESS D YES, C IT IS DONE",
+             State::MASTER_TASKS, State::MASTER_MARK_MILESTONE_DONE);
+      break;
+    case State::MASTER_MARK_MILESTONE_DONE:
+      prompt(State::MASTER_MARK_MILESTONE_DONE, "WRITE DONE! BESIDE IT. DO NOT CROSS IT OUT. MARK THE NEW CURRENT MILESTONE. PRESS D WHEN DONE",
+             State::MASTER_TASKS, State::MASTER_MARK_MILESTONE_DONE);
+      break;
+    case State::MASTER_TASKS:
+      prompt(State::MASTER_TASKS, "DO YOU HAVE A TASK LIST FOR THE CURRENT MILESTONE? PRESS D YES, C NO",
+             State::MASTER_SUCCESS, State::MASTER_WRITE_TASKS);
+      break;
+    case State::MASTER_WRITE_TASKS:
+      prompt(State::MASTER_WRITE_TASKS, "WRITE THE TASK LIST FOR THE CURRENT MILESTONE. PRESS D WHEN DONE",
+             State::MASTER_SUCCESS, State::MASTER_WRITE_TASKS);
+      break;
+    case State::MASTER_BUILD_0:
+      prompt(State::MASTER_BUILD_0, "PREPARE A PEN, PAPER AND A CLEAN, SEMI-QUIET PLACE. PRESS D WHEN READY",
+             State::MASTER_BUILD_1, State::MASTER_BUILD_0);
+      break;
+    case State::MASTER_BUILD_1:
+      prompt(State::MASTER_BUILD_1, "WRITE 'MASTERPLAN' AT THE TOP OF THE PAGE. PRESS D WHEN DONE",
+             State::MASTER_BUILD_2, State::MASTER_BUILD_1);
+      break;
+    case State::MASTER_BUILD_2:
+      prompt(State::MASTER_BUILD_2, "WRITE YOUR BIGGEST GOAL. PRESS D WHEN DONE",
+             State::MASTER_BUILD_3, State::MASTER_BUILD_2);
+      break;
+    case State::MASTER_BUILD_3:
+      prompt(State::MASTER_BUILD_3, "WRITE YOUR HORIZONS, EACH WITH A START DATE AND DURATION. PRESS D WHEN DONE",
+             State::MASTER_BUILD_4, State::MASTER_BUILD_3);
+      break;
+    case State::MASTER_BUILD_4:
+      prompt(State::MASTER_BUILD_4, "MARK THE CURRENT HORIZON WITH A LINE. PRESS D WHEN DONE",
+             State::MASTER_BUILD_5, State::MASTER_BUILD_4);
+      break;
+    case State::MASTER_BUILD_5:
+      prompt(State::MASTER_BUILD_5, "WRITE THE MILESTONES FOR THE CURRENT HORIZON. PRESS D WHEN DONE",
+             State::MASTER_BUILD_6, State::MASTER_BUILD_5);
+      break;
+    case State::MASTER_BUILD_6:
+      prompt(State::MASTER_BUILD_6, "MARK THE CURRENT MILESTONE WITH A LINE. PRESS D WHEN DONE",
+             State::MASTER_BUILD_7, State::MASTER_BUILD_6);
+      break;
+    case State::MASTER_BUILD_7:
+      prompt(State::MASTER_BUILD_7, "COMPILE THE TASK LIST FOR THE CURRENT MILESTONE. PRESS D WHEN DONE",
+             State::MASTER_SUCCESS, State::MASTER_BUILD_7);
+      break;
+    case State::MASTER_SUCCESS:
+      prompt(State::MASTER_SUCCESS, "Well Done! Now you have a map. Work according to it, work on your task list daily, and finish it as soon as possible! JUST PRESS D FOR NO REASON!",
+             State::MASTER_WALL_1, State::MASTER_WALL_1);
+      break;
+    case State::MASTER_WALL_1:
+      prompt(State::MASTER_WALL_1, "PUT A4 PAPER 1 ON WALL: MAIN GOAL AND HORIZONS. PRESS D WHEN DONE",
+             State::MASTER_WALL_2, State::MASTER_WALL_1);
+      break;
+    case State::MASTER_WALL_2:
+      prompt(State::MASTER_WALL_2, "PUT A4 PAPER 2 ON WALL: CURRENT HORIZON MILESTONES. PRESS D WHEN DONE",
+             State::MASTER_WALL_3, State::MASTER_WALL_2);
+      break;
+    case State::MASTER_WALL_3:
+      prompt(State::MASTER_WALL_3, "PUT A4 PAPER 3 ON WALL: CURRENT MILESTONE TASKS. PRESS D WHEN DONE",
+             State::WORK_START, State::MASTER_WALL_3);
+      break;
+    case State::WORK_PRECHECK:
+      startWorkPrecheck();
+      break;
+    case State::WORK_START:
+      if (!workCanFit(Config::POMODORO_MINUTES)) { workOver(); break; }
+      prompt(State::WORK_START, "1. START WORKING / PRESS D WHEN STARTED", State::POMO_TIMER, State::WORK_START);
+      break;
+    case State::POMO_TIMER:
+      if (timerMode != TimerMode::COUNTDOWN) startWorkPomodoro();
+      break;
+    case State::POMO_ALARM:
+      startRepeatingAlarm();
+      showMessage("POMO COMPLETE / PRESS D TO STOP ALARM AND START BREAK");
+      break;
+    case State::POMO_BREAK:
+      if (timerMode != TimerMode::COUNTDOWN) {
+        uint16_t breakMinutes = (saved.workSessionsDone > 0 && saved.workSessionsDone % 4 == 0) ? Config::LONG_BREAK_MINUTES : Config::SHORT_BREAK_MINUTES;
+        startCountdown(State::POMO_BREAK, breakMinutes * 60UL, "POMO BREAK");
+      }
+      showMessage("POMO BREAK !!! - STOP DOING ANYTHING / REMAINING: " + String((timerDurationMs / 60000UL)) + "m");
+      break;
+    case State::PRAYER_PROMPT:
+      showMessage(prayerMessage(currentPrayerIndex));
+      break;
+    case State::LUNCH_ASK:
+      prompt(State::LUNCH_ASK, "DO YOU WANT TO EAT LUNCH? PRESS D FOR YES, C FOR NO",
+             State::LUNCH_FOOD, State::PRAYER_PROMPT);
+      break;
+    case State::LUNCH_FOOD:
+      prompt(State::LUNCH_FOOD, "DO YOU HAVE FOOD OR MUST YOU COOK? PRESS C: I HAVE FOOD, D: I MUST COOK",
+             State::LUNCH_COOK, State::LUNCH_START_EAT);
+      break;
+    case State::LUNCH_COOK:
+      if (timerMode != TimerMode::COUNT_UP) startStopwatch(State::LUNCH_COOK, "COOKING LUNCH", Config::MEAL_RECOMMENDED_MINUTES);
+      showMessage("COOKING LUNCH / 0m/25m - PRESS D WHEN DONE");
+      break;
+    case State::LUNCH_START_EAT:
+      prompt(State::LUNCH_START_EAT, "PRESS D WHEN YOU STARTED EATING",
+             State::LUNCH_EAT, State::LUNCH_START_EAT);
+      break;
+    case State::LUNCH_EAT:
+      if (timerMode != TimerMode::COUNT_UP) startStopwatch(State::LUNCH_EAT, "EATING LUNCH", Config::MEAL_RECOMMENDED_MINUTES);
+      showMessage("EATING LUNCH / 0m/25m - PRESS D WHEN DONE");
+      break;
+    case State::FLOWB_HOME_OUTSIDE:
+      prompt(State::FLOWB_HOME_OUTSIDE, "ARE YOU HOME OR OUTSIDE? PRESS D FOR HOME, C FOR OUTSIDE",
+             State::PREP_BATH, State::FLOWB_GYM_CLOTHES);
+      break;
+    case State::FLOWB_GYM_CLOTHES:
+      beginFlowBFromOutside();
+      break;
+    case State::FLOWB_CHANGE_GYM:
+      prompt(State::FLOWB_CHANGE_GYM,
+             "GO HOME, CHANGE INTO GYM SUIT, THEN GO TO THE GRASS PARK. PRESS D WHEN AT THE GRASS",
+             State::GO_PARK, State::FLOWB_CHANGE_GYM);
+      break;
+    case State::PREP_BATH:
+      prompt(State::PREP_BATH, "GO TO BATH / PRESS D WHEN DONE", State::PREP_CLOTHES, State::PREP_BATH);
+      break;
+    case State::PREP_CLOTHES:
+      prompt(State::PREP_CLOTHES,
+             todayIsGymDay()
+               ? "WEAR YOUR GYM SUIT / PRESS D WHEN DONE"
+               : "WEAR YOUR FORMAL OUTFIT / PRESS D WHEN DONE",
+             State::GO_PARK, State::PREP_CLOTHES);
+      break;
+    case State::GO_PARK:
+      prompt(State::GO_PARK,
+             todayIsGymDay()
+               ? "GO TO GRASS PARK NEAR GYM / PRESS D WHEN YOU REACHED THERE"
+               : "GO TO LIBRARY PARK / PRESS D WHEN YOU REACHED THERE",
+             State::WAIT_GATE, State::GO_PARK);
+      break;
+    case State::WAIT_GATE:
+      startGateWait();
+      break;
+    case State::CALL_ASK:
+      prompt(State::CALL_ASK, "DO YOU WANT TO TALK WITH HER TODAY? PRESS D FOR YES, C FOR NO",
+             State::CALL_TIMER, State::VENUE_START);
+      break;
+    case State::CALL_TIMER:
+      if (timerMode != TimerMode::COUNTDOWN) startCallTimer(false);
+      break;
+    case State::CALL_BREAK:
+      if (timerMode != TimerMode::COUNTDOWN) startCountdown(State::CALL_BREAK, Config::SHORT_BREAK_MINUTES * 60UL, "CALL BREAK");
+      showMessage("CALL BREAK - YOU CAN KEEP TALKING / PRESS D IF YOU ENDED THE CALL");
+      break;
+    case State::CALL_ALARM:
+      startRepeatingAlarm();
+      showMessage("END THE CALL NOW / PRESS D TO STOP ALARM");
+      break;
+    case State::CALL_AGAIN:
+      prompt(State::CALL_AGAIN, "TALK WITH HER AGAIN? PRESS D FOR YES, C FOR NO",
+             State::CALL_TIMER, State::VENUE_START);
+      break;
+    case State::VENUE_START:
+      prompt(State::VENUE_START,
+             "GET INSIDE THE " + selectedActivity() + ". PRESS D WHEN YOU STARTED " +
+             (selectedActivity() == "GYM" ? "WORKOUT" : "READING"),
+             State::GYM_TIMER, State::VENUE_START);
+      break;
+    case State::GYM_TIMER:
+      if (timerMode != TimerMode::COUNTDOWN) startGymTimer();
+      break;
+    case State::GYM_ALARM:
+      startRepeatingAlarm();
+      showMessage("SESSION COMPLETE / PRESS D TO STOP ALARM AND START BREAK");
+      break;
+    case State::GYM_BREAK:
+      if (timerMode != TimerMode::COUNTDOWN) startCountdown(State::GYM_BREAK, Config::SHORT_BREAK_MINUTES * 60UL, "POMO BREAK");
+      showMessage("POMO BREAK !!! - STOP DOING ANYTHING / REMAINING: 5m");
+      break;
+    case State::GYM_CONTINUE:
+      prompt(State::GYM_CONTINUE, "DO YOU WANT TO CONTINUE? PRESS D FOR YES, C FOR NO",
+             State::GYM_TIMER, State::RETURN_HOME_AFTER_GYM);
+      break;
+    case State::RETURN_HOME_AFTER_GYM:
+      prompt(State::RETURN_HOME_AFTER_GYM,
+             "GO BACK HOME / CHANGE YOUR CLOTHES / PRESS D WHEN CHANGED CLOTHES",
+             State::EVENING_PRAY_QUESTION, State::RETURN_HOME_AFTER_GYM);
+      break;
+    case State::EVENING_HOME:
+      prompt(State::EVENING_HOME, "GO HOME. PRESS D WHEN HOME",
+             State::EVENING_PRAY_QUESTION, State::EVENING_HOME);
+      break;
+    case State::EVENING_PRAY_QUESTION:
+      prompt(State::EVENING_PRAY_QUESTION,
+             "CAN YOU PRAY TONIGHT? PRESS D FOR YES, C IF YOU NEED A SHOWER (GHUSL) FIRST",
+             State::DINNER_ASK, State::DINNER_ASK);
+      break;
+    case State::DINNER_ASK:
+      startDinnerFlow();
+      break;
+    case State::DINNER_FOOD:
+      prompt(State::DINNER_FOOD, "DO YOU HAVE FOOD OR MUST YOU COOK? PRESS C: I HAVE FOOD, D: I MUST COOK",
+             State::DINNER_COOK, State::DINNER_START_EAT);
+      break;
+    case State::DINNER_COOK:
+      if (timerMode != TimerMode::COUNT_UP) startStopwatch(State::DINNER_COOK, "COOKING DINNER", Config::MEAL_RECOMMENDED_MINUTES);
+      showMessage("COOKING DINNER / 0m/25m - PRESS D WHEN DONE");
+      break;
+    case State::DINNER_START_EAT:
+      prompt(State::DINNER_START_EAT, "PRESS D WHEN YOU STARTED DINNER",
+             State::DINNER_EAT, State::DINNER_START_EAT);
+      break;
+    case State::DINNER_EAT:
+      if (timerMode != TimerMode::COUNT_UP) startStopwatch(State::DINNER_EAT, "EATING DINNER", Config::MEAL_RECOMMENDED_MINUTES);
+      showMessage("EATING DINNER / 0m/25m - PRESS D WHEN DONE");
+      break;
+    case State::SLEEP_STEP_1:
+      prompt(State::SLEEP_STEP_1, "POWER OFF YOUR PC AND ALL ELECTRONICS / PRESS D WHEN DONE",
+             State::SLEEP_STEP_2, State::SLEEP_STEP_1);
+      break;
+    case State::SLEEP_STEP_2:
+      prompt(State::SLEEP_STEP_2, "DRINK HALF GLASS OF WATER / RINSE MOUTH AND BRUSH TEETH / PRESS D WHEN DONE",
+             State::SLEEP_STEP_3, State::SLEEP_STEP_2);
+      break;
+    case State::SLEEP_STEP_3:
+      prompt(State::SLEEP_STEP_3, "GO PEE (BATHROOM) / PRESS D WHEN DONE",
+             State::SLEEP_STEP_4, State::SLEEP_STEP_3);
+      break;
+    case State::SLEEP_STEP_4:
+      prompt(State::SLEEP_STEP_4, "MAKE YOUR BED: ARRANGE PILLOWS AND TIDY IT UP / PRESS D WHEN DONE",
+             State::SLEEP_STEP_5, State::SLEEP_STEP_4);
+      break;
+    case State::SLEEP_STEP_5:
+      prompt(State::SLEEP_STEP_5, "PUT DEVICE ON NEAR TABLE AND MAKE SURE IT IS PLUGGED IN / PRESS D WHEN DONE",
+             State::SLEEP_STEP_6, State::SLEEP_STEP_5);
+      break;
+    case State::SLEEP_STEP_6:
+      prompt(State::SLEEP_STEP_6, "TURN OFF THE LAMPS OF THE ROOM / PRESS D WHEN DONE",
+             State::FINAL_PRAYER_WAIT, State::SLEEP_STEP_6);
+      break;
+    case State::FINAL_PRAYER_WAIT:
+      finalPrayerWait();
+      break;
+    case State::DONE_SLEEP:
+      setFlag(PF_SLEEP_COMPLETE);
+      transition(State::SLEEP_SCREEN);
+      break;
+    default:
+      break;
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Timer callback and display renderers
+// -----------------------------------------------------------------------------
+void timerExpired() {
+  switch (state) {
+    case State::RELAX_TIMER:
+      transition(State::RELAX_ALARM);
+      break;
+    case State::POMO_TIMER:
+      ++saved.workSessionsDone;
+      saveProgress();
+      transition(State::POMO_ALARM);
+      break;
+    case State::POMO_BREAK:
+      startPrayerCheck(afterPomodoroBreak);
+      break;
+    case State::CALL_TIMER:
+      startCountdown(State::CALL_BREAK, Config::SHORT_BREAK_MINUTES * 60UL, "CALL BREAK");
+      showMessage("CALL BREAK - YOU CAN KEEP TALKING / PRESS D IF ENDED");
+      break;
+    case State::CALL_BREAK:
+      if (callEndedDuringBreak) {
+        transition(State::VENUE_START);
+      } else {
+        transition(State::CALL_ALARM);
+      }
+      break;
+    case State::GYM_TIMER:
+      transition(State::GYM_ALARM);
+      break;
+    case State::GYM_BREAK:
+      transition(State::GYM_CONTINUE);
+      break;
+    case State::WAIT_GATE:
+      transition(State::CALL_ASK);
+      break;
+    default:
+      timerMode = TimerMode::NONE;
+      break;
+  }
+}
+
+void renderTimerForState(uint32_t secondsLeft) {
+  switch (state) {
+    case State::RELAX_TIMER:
+      showRemaining("RELAX FOR", secondsLeft);
+      break;
+    case State::POMO_TIMER:
+      showRemaining(workContext == WorkContext::ORGANIZE ? "ORGANIZE" : "WORK FOR", secondsLeft);
+      break;
+    case State::POMO_BREAK:
+      showRemaining("POMO BREAK", secondsLeft);
+      break;
+    case State::CALL_TIMER:
+      showRemaining("TALK WITH HER", secondsLeft);
+      break;
+    case State::CALL_BREAK:
+      showRemaining("CALL BREAK", secondsLeft);
+      break;
+    case State::GYM_TIMER:
+      showRemaining(selectedActivity() == "GYM" ? "WORKOUT" : "READING", secondsLeft);
+      break;
+    case State::GYM_BREAK:
+      showRemaining("POMO BREAK", secondsLeft);
+      break;
+    default:
+      break;
+  }
+}
+
+void renderStopwatchForState(uint32_t secondsElapsed) {
+  uint32_t minutes = secondsElapsed / 60;
+  uint32_t seconds = secondsElapsed % 60;
+  String label;
+  if (state == State::LUNCH_COOK) label = "COOKING LUNCH";
+  else if (state == State::LUNCH_EAT) label = "EATING LUNCH";
+  else if (state == State::DINNER_COOK) label = "COOKING DINNER";
+  else label = "EATING DINNER";
+  showRemaining(label, secondsElapsed, Config::MEAL_RECOMMENDED_MINUTES);
+}
+
+// -----------------------------------------------------------------------------
+// Work and routine transitions
+// -----------------------------------------------------------------------------
+void afterOrganizePomodoro() {
+  workContext = WorkContext::ORGANIZE;
+  afterPomodoroBreak = State::ORG_QUESTION;
+  saveProgress();
+}
+
+void afterNormalWorkPomodoro() {
+  workContext = WorkContext::NORMAL_WORK;
+  afterPomodoroBreak = State::WORK_START;
+  saveProgress();
+}
+
+void startAppropriateWorkBreak() {
+  tm local{};
+  uint16_t breakMinutes = (saved.workSessionsDone > 0 && saved.workSessionsDone % 4 == 0)
+                            ? Config::LONG_BREAK_MINUTES : Config::SHORT_BREAK_MINUTES;
+  if (!workCanFit(breakMinutes + Config::POMODORO_MINUTES)) {
+    workOver();
+    return;
+  }
+  startCountdown(State::POMO_BREAK, breakMinutes * 60UL, "POMO BREAK");
+}
+
+void beginCurrentWorkPomodoro() {
+  if (!workCanFit(Config::POMODORO_MINUTES)) { workOver(); return; }
+  startWorkPomodoro();
+}
+
+void startLunch() {
+  prompt(State::LUNCH_ASK, "DO YOU WANT TO EAT LUNCH? PRESS D FOR YES, C FOR NO",
+         State::LUNCH_FOOD, State::PRAYER_PROMPT);
+}
+
+void afterLunch() {
+  saved.lunchDecision = saved.lunchDecision == 0 ? 2 : saved.lunchDecision;
+  saveProgress();
+  if (prayerCheckActive) continuePrayerCheck();
+  else startPrayerCheck(State::WORK_PRECHECK);
+}
+
+void afterDinner() {
+  startPrayerCheck(State::SLEEP_STEP_1);
+}
+
+void finalPrayerWait(bool saveCheckpoint) {
+  if (!eveningPrayerAllowed) {
+    finishSleep();
+    return;
+  }
+  PrayerDay day{};
+  tm local{};
+  if (!getLocalTimeSafe(local) || !prayerTimes.find(makeDateKey(local), day)) {
+    finishSleep();
+    return;
+  }
+  uint16_t nowMinute = currentMinuteOfDay(local);
+  int nextIndex = -1;
+  uint16_t nextMinute = 1440;
+  for (uint8_t i = 0; i < 3; ++i) {
+    if (!(saved.prayerDone & (1U << i))) {
+      uint16_t pmin = prayerMinute(i, day);
+      if (pmin > nowMinute && pmin < nextMinute) {
+        nextMinute = pmin;
+        nextIndex = i;
+      }
+    }
+  }
+  if (nextIndex < 0) {
+    startPrayerCheck(State::DONE_SLEEP);
+    return;
+  }
+  state = State::FINAL_PRAYER_WAIT;
+  saved.state = static_cast<uint16_t>(state);
+  if (saveCheckpoint) saveProgress();
+  showMessage("WAIT " + String(nextMinute - nowMinute) + "M FOR " + prayerName(nextIndex) + " / PRAY BEFORE SLEEP");
+}
+
+// -----------------------------------------------------------------------------
+// Button state transitions
+// -----------------------------------------------------------------------------
+void handleButton(Button button) {
+  if (button == Button::NONE) return;
+  bool isD = button == Button::D;
+
+  if (state == State::WAKE_ALARM) {
+    if (isD) {
+      stopAllAlarmOutputs();
+      saved.flags |= PF_DAY_STARTED;
+      saveProgress();
+      beginFlowA();
+    }
+    return;
+  }
+
+  switch (state) {
+    case State::START_PROMPT:
+      if (isD) beginSelectedFlow();
+      break;
+    case State::RESUME_PROMPT:
+      if (isD) transition(State::RESUME_STEP);
+      else {
+        resetDailyState(saved.dateKey);
+        transition(State::START_PROMPT);
+      }
+      break;
+    case State::RESUME_STEP: {
+      State interrupted = static_cast<State>(saved.interruptedState);
+      if (isD) {
+        switch (interrupted) {
+          case State::SHOWER: saved.flags |= PF_SHOWER_COMPLETE; break;
+          case State::FAJR_PRAYER: saved.prayerDone |= 0x01; break;
+          case State::PRAYER_PROMPT: saved.prayerDone |= static_cast<uint8_t>(1U << currentPrayerIndex); break;
+          case State::GO_NATURE: saved.flags |= PF_WAKE_COMPLETE; saved.location = static_cast<uint8_t>(Location::OUTSIDE); locationState = Location::OUTSIDE; break;
+          case State::RELAX_TIMER: case State::RELAX_ALARM: saved.flags |= PF_RELAX_COMPLETE; break;
+          case State::RETURN_HOME_AFTER_RELAX: saved.flags |= PF_RETURNED_HOME_AM; saved.location = static_cast<uint8_t>(Location::HOME); locationState = Location::HOME; break;
+          case State::RETURN_HOME_AFTER_GYM: saved.flags |= PF_GYMLIB_COMPLETE | PF_RETURNED_HOME_PM; saved.location = static_cast<uint8_t>(Location::HOME); locationState = Location::HOME; break;
+          case State::EVENING_HOME: saved.location = static_cast<uint8_t>(Location::HOME); locationState = Location::HOME; break;
+          case State::GO_PARK: case State::FLOWB_CHANGE_GYM: saved.location = static_cast<uint8_t>(Location::OUTSIDE); locationState = Location::OUTSIDE; break;
+          case State::ORG_QUESTION: saved.flags |= PF_ORGANIZE_COMPLETE; break;
+          case State::MASTER_WALL_3: saved.flags |= PF_MASTER_COMPLETE; break;
+          case State::POMO_TIMER: ++saved.workSessionsDone; break;
+          case State::LUNCH_EAT: saved.lunchEaten = 1; saved.lunchDecision = 2; break;
+          case State::DINNER_EAT: saved.dinnerEaten = 1; saved.dinnerDecision = 2; break;
+          case State::EVENING_PRAY_QUESTION: eveningPrayerAllowed = true; break;
+          default: break;
+        }
+      }
+      State target = isD ? static_cast<State>(saved.interruptedNextD) : interrupted;
+      if (interrupted == State::CALL_BREAK) {
+        callEndedDuringBreak = static_cast<State>(saved.interruptedNextD) == State::VENUE_START;
+      }
+      saveProgress();
+      tm local{};
+      if (getLocalTimeSafe(local)) {
+        uint16_t m = currentMinuteOfDay(local);
+        if (m >= Config::FLOW_C_START && interrupted == State::EVENING_PRAY_QUESTION &&
+            static_cast<State>(saved.interruptedNextD) != State::DINNER_ASK) {
+          showEveningResumeQuestion(static_cast<State>(saved.interruptedNextD));
+        }
+        else if (m >= Config::FLOW_C_START && isFlowCResumeState(interrupted)) {
+          showEveningResumeQuestion(target);
+        }
+        else if (m >= Config::FLOW_C_START) beginFlowC();
+        else if (m >= Config::FLOW_B_START && flagSet(PF_GYMLIB_COMPLETE)) startEvening();
+        else if (m >= Config::FLOW_B_START && !isFlowBState(interrupted)) beginFlowB();
+        else if (interrupted == State::PRAYER_PROMPT && isD) startPrayerCheck(prayerReturnState);
+        else if (interrupted == State::RELAX_ALARM && isD) { speakerStop(); afterRelaxation(); }
+        else if (interrupted == State::POMO_ALARM && isD) { speakerStop(); startAppropriateWorkBreak(); }
+        else if (interrupted == State::GYM_ALARM && isD) { speakerStop(); startCountdown(State::GYM_BREAK, Config::SHORT_BREAK_MINUTES * 60UL, "POMO BREAK"); }
+        else if (interrupted == State::CALL_ALARM && isD) { speakerStop(); if (saved.callsDone >= Config::CALL_LIMIT) transition(State::VENUE_START); else transition(State::CALL_AGAIN); }
+        else if (interrupted == State::FLOWB_CHANGE_GYM && isD) { setLocation(Location::OUTSIDE); startGateWait(); }
+        else if (interrupted == State::RETURN_HOME_AFTER_RELAX && isD) startPrayerCheck(State::ORG_QUESTION);
+        else if (interrupted == State::LUNCH_EAT && isD) startPrayerCheck(prayerReturnState);
+        else if (interrupted == State::DINNER_EAT && isD) startPrayerCheck(State::SLEEP_STEP_1);
+        else if (interrupted == State::MASTER_WALL_3 && isD) startWorkPrecheck();
+        else if (interrupted == State::ORG_QUESTION && isD) startMasterplan();
+        else if (m >= Config::FLOW_B_START && isFlowBState(interrupted)) transition(target);
+        else if (target == State::START_PROMPT || target == State::RESUME_STEP || target == State::SLEEP_SCREEN) beginFlowA();
+        else transition(target);
+      } else transition(State::START_PROMPT);
+      break;
+    }
+    case State::SHOWER:
+      if (isD) { saved.flags |= PF_SHOWER_COMPLETE; saveProgress(); transition(State::GET_READY); }
+      break;
+    case State::GET_READY:
+      if (isD) transition(State::WAIT_FAJR);
+      break;
+    case State::FAJR_PRAYER:
+      if (isD) {
+        saved.prayerDone |= 0x01;
+        saveProgress();
+        transition(State::GYM_CLOTHES_RECHECK);
+      }
+      break;
+    case State::GYM_CLOTHES_RECHECK:
+      if (isD) transition(State::GO_NATURE);
+      break;
+    case State::GO_NATURE:
+      if (isD) {
+        setLocation(Location::OUTSIDE);
+        setFlag(PF_WAKE_COMPLETE);
+        tm local{};
+        if (!getLocalTimeSafe(local)) {
+          showMessage("TIME NOT SET / CHECK WIFI AND CLOCK");
+          break;
+        }
+        if (currentMinuteOfDay(local) >= Config::RELAXATION_CUTOFF) {
+          setFlag(PF_RELAX_COMPLETE);
+          afterRelaxation();
+        } else {
+          startRelaxation();
+        }
+      }
+      break;
+    case State::RELAX_ALARM:
+      if (isD) { speakerStop(); afterRelaxation(); }
+      break;
+    case State::RETURN_HOME_AFTER_RELAX:
+      if (isD) {
+        setLocation(Location::HOME);
+        setFlag(PF_RETURNED_HOME_AM);
+        startPrayerCheck(State::ORG_QUESTION);
+      }
+      break;
+    case State::ORG_QUESTION:
+      if (isD) { setFlag(PF_ORGANIZE_COMPLETE); startMasterplan(); }
+      else {
+        if (!workCanFit(Config::POMODORO_MINUTES)) workOver();
+        else { workContext = WorkContext::ORGANIZE; transition(State::ORG_START); }
+      }
+      break;
+    case State::ORG_START:
+      if (isD) { workContext = WorkContext::ORGANIZE; beginCurrentWorkPomodoro(); }
+      break;
+    case State::MASTER_ENTRY:
+      if (isD) transition(State::MASTER_REVIEW_GOAL);
+      else transition(State::MASTER_BUILD_0);
+      break;
+    case State::MASTER_REVIEW_GOAL:
+    case State::MASTER_REVIEW_HORIZONS:
+      transition(isD ? static_cast<State>(saved.nextD) : State::MASTER_BUILD_0);
+      break;
+    case State::MASTER_REVIEW_HORIZON_CURRENT:
+      transition(isD ? State::MASTER_MILESTONES : State::MASTER_MARK_HORIZON_DONE);
+      break;
+    case State::MASTER_MARK_HORIZON_DONE:
+      if (isD) transition(State::MASTER_MILESTONES);
+      break;
+    case State::MASTER_MILESTONES:
+      transition(isD ? State::MASTER_REVIEW_MILESTONE_CURRENT : State::MASTER_WRITE_MILESTONES);
+      break;
+    case State::MASTER_WRITE_MILESTONES:
+      if (isD) transition(State::MASTER_REVIEW_MILESTONE_CURRENT);
+      break;
+    case State::MASTER_REVIEW_MILESTONE_CURRENT:
+      transition(isD ? State::MASTER_TASKS : State::MASTER_MARK_MILESTONE_DONE);
+      break;
+    case State::MASTER_MARK_MILESTONE_DONE:
+      if (isD) transition(State::MASTER_TASKS);
+      break;
+    case State::MASTER_TASKS:
+      transition(isD ? State::MASTER_SUCCESS : State::MASTER_WRITE_TASKS);
+      break;
+    case State::MASTER_WRITE_TASKS:
+      if (isD) transition(State::MASTER_SUCCESS);
+      break;
+    case State::MASTER_BUILD_0: if (isD) transition(State::MASTER_BUILD_1); break;
+    case State::MASTER_BUILD_1: if (isD) transition(State::MASTER_BUILD_2); break;
+    case State::MASTER_BUILD_2: if (isD) transition(State::MASTER_BUILD_3); break;
+    case State::MASTER_BUILD_3: if (isD) transition(State::MASTER_BUILD_4); break;
+    case State::MASTER_BUILD_4: if (isD) transition(State::MASTER_BUILD_5); break;
+    case State::MASTER_BUILD_5: if (isD) transition(State::MASTER_BUILD_6); break;
+    case State::MASTER_BUILD_6: if (isD) transition(State::MASTER_BUILD_7); break;
+    case State::MASTER_BUILD_7: if (isD) transition(State::MASTER_SUCCESS); break;
+    case State::MASTER_SUCCESS: if (isD) transition(State::MASTER_WALL_1); break;
+    case State::MASTER_WALL_1: if (isD) transition(State::MASTER_WALL_2); break;
+    case State::MASTER_WALL_2: if (isD) transition(State::MASTER_WALL_3); break;
+    case State::MASTER_WALL_3:
+      if (isD) { setFlag(PF_MASTER_COMPLETE); startWorkPrecheck(); }
+      break;
+    case State::WORK_START:
+      if (isD) { workContext = WorkContext::NORMAL_WORK; beginCurrentWorkPomodoro(); }
+      break;
+    case State::POMO_ALARM:
+      if (isD) {
+        speakerStop();
+        if (workContext == WorkContext::ORGANIZE) afterOrganizePomodoro();
+        else afterNormalWorkPomodoro();
+        uint16_t breakMins = (saved.workSessionsDone > 0 && saved.workSessionsDone % 4 == 0)
+                               ? Config::LONG_BREAK_MINUTES : Config::SHORT_BREAK_MINUTES;
+        if (workCanFit(breakMins + Config::POMODORO_MINUTES)) {
+          startCountdown(State::POMO_BREAK, breakMins * 60UL, "POMO BREAK");
+        } else workOver();
+      }
+      break;
+    case State::PRAYER_PROMPT:
+      if (isD) afterPrayerDone();
+      break;
+    case State::LUNCH_ASK:
+      if (isD) { saved.lunchDecision = 2; saveProgress(); transition(State::LUNCH_FOOD); }
+      else { saved.lunchDecision = 1; saveProgress(); continuePrayerCheck(); }
+      break;
+    case State::LUNCH_FOOD:
+      if (isD) transition(State::LUNCH_COOK);
+      else transition(State::LUNCH_START_EAT);
+      break;
+    case State::LUNCH_COOK:
+      if (isD) { timerMode = TimerMode::NONE; transition(State::LUNCH_START_EAT); }
+      break;
+    case State::LUNCH_START_EAT:
+      if (isD) { startMealTimer(State::LUNCH_EAT, "EATING LUNCH"); }
+      break;
+    case State::LUNCH_EAT:
+      if (isD) {
+        timerMode = TimerMode::NONE;
+        saved.lunchEaten = 1;
+        if (!saved.lunchDecision) saved.lunchDecision = 2;
+        saveProgress();
+        afterLunch();
+      }
+      break;
+    case State::FLOWB_HOME_OUTSIDE:
+      if (isD) { setLocation(Location::HOME); transition(State::PREP_BATH); }
+      else { setLocation(Location::OUTSIDE); beginFlowBFromOutside(); }
+      break;
+    case State::FLOWB_GYM_CLOTHES:
+      if (isD) transition(State::GO_PARK);
+      else transition(State::FLOWB_CHANGE_GYM);
+      break;
+    case State::FLOWB_CHANGE_GYM:
+      if (isD) { setLocation(Location::OUTSIDE); transition(State::WAIT_GATE); }
+      break;
+    case State::PREP_BATH:
+      if (isD) transition(State::PREP_CLOTHES);
+      break;
+    case State::PREP_CLOTHES:
+      if (isD) transition(State::GO_PARK);
+      break;
+    case State::GO_PARK:
+      if (isD) { setLocation(Location::OUTSIDE); startGateWait(); }
+      break;
+    case State::CALL_ASK:
+      if (isD) startCallTimer();
+      else transition(State::VENUE_START);
+      break;
+    case State::CALL_BREAK:
+      if (isD) {
+        callEndedDuringBreak = true;
+        saved.nextD = static_cast<uint16_t>(State::VENUE_START);
+        saveProgress();
+      } // Timer continues to the end of the 5-minute break.
+      break;
+    case State::CALL_ALARM:
+      if (isD) {
+        speakerStop(); callWasForcedToStop = true;
+        if (saved.callsDone >= Config::CALL_LIMIT) transition(State::VENUE_START);
+        else transition(State::CALL_AGAIN);
+      }
+      break;
+    case State::CALL_AGAIN:
+      if (isD && saved.callsDone < Config::CALL_LIMIT) startCallTimer();
+      else transition(State::VENUE_START);
+      break;
+    case State::VENUE_START:
+      if (isD) startGymTimer();
+      break;
+    case State::GYM_ALARM:
+      if (isD) {
+        speakerStop();
+        startCountdown(State::GYM_BREAK, Config::SHORT_BREAK_MINUTES * 60UL, "POMO BREAK");
+      }
+      break;
+    case State::GYM_CONTINUE:
+      if (isD) startGymTimer();
+      else transition(State::RETURN_HOME_AFTER_GYM);
+      break;
+    case State::RETURN_HOME_AFTER_GYM:
+      if (isD) {
+        setLocation(Location::HOME);
+        setFlag(PF_GYMLIB_COMPLETE);
+        setFlag(PF_RETURNED_HOME_PM);
+        startEvening();
+      }
+      break;
+    case State::EVENING_HOME:
+      if (isD) { setLocation(Location::HOME); transition(State::EVENING_PRAY_QUESTION); }
+      break;
+    case State::EVENING_PRAY_QUESTION:
+      if (pendingEveningResume ||
+          static_cast<State>(saved.nextD) != State::DINNER_ASK ||
+          static_cast<State>(saved.nextC) != State::DINNER_ASK) {
+        State resumeTarget = pendingEveningResume ? pendingEveningResumeTarget
+                                                   : static_cast<State>(saved.nextD);
+        pendingEveningResume = false;
+        eveningPrayerAllowed = isD;
+        if (isD) startPrayerCheck(resumeTarget);
+        else transition(resumeTarget);
+      } else {
+        eveningPrayerAllowed = isD;
+        if (isD) startPrayerCheck(State::DINNER_ASK);
+        else startDinnerFlow();
+      }
+      break;
+    case State::DINNER_ASK:
+      if (isD) { saved.dinnerDecision = 2; saveProgress(); transition(State::DINNER_FOOD); }
+      else { saved.dinnerDecision = 1; saveProgress(); startPrayerCheck(State::SLEEP_STEP_1); }
+      break;
+    case State::DINNER_FOOD:
+      if (isD) transition(State::DINNER_COOK);
+      else transition(State::DINNER_START_EAT);
+      break;
+    case State::DINNER_COOK:
+      if (isD) { timerMode = TimerMode::NONE; transition(State::DINNER_START_EAT); }
+      break;
+    case State::DINNER_START_EAT:
+      if (isD) startMealTimer(State::DINNER_EAT, "EATING DINNER");
+      break;
+    case State::DINNER_EAT:
+      if (isD) {
+        timerMode = TimerMode::NONE;
+        saved.dinnerEaten = 1;
+        if (!saved.dinnerDecision) saved.dinnerDecision = 2;
+        saveProgress();
+        afterDinner();
+      }
+      break;
+    case State::SLEEP_STEP_1:
+      if (isD) startPrayerCheck(State::SLEEP_STEP_2);
+      break;
+    case State::SLEEP_STEP_2:
+      if (isD) startPrayerCheck(State::SLEEP_STEP_3);
+      break;
+    case State::SLEEP_STEP_3:
+      if (isD) startPrayerCheck(State::SLEEP_STEP_4);
+      break;
+    case State::SLEEP_STEP_4:
+      if (isD) startPrayerCheck(State::SLEEP_STEP_5);
+      break;
+    case State::SLEEP_STEP_5:
+      if (isD) startPrayerCheck(State::SLEEP_STEP_6);
+      break;
+    case State::SLEEP_STEP_6:
+      if (isD) startPrayerCheck(State::FINAL_PRAYER_WAIT);
+      break;
+    case State::FINAL_PRAYER_WAIT:
+      // Deliberately no button action; this state waits for the next azan time.
+      break;
+    default:
+      break;
+  }
+}
+
+// -----------------------------------------------------------------------------
+// State-aware entry and background updates
+// -----------------------------------------------------------------------------
+String stateName(State s) {
+  switch (s) {
+    case State::SLEEP_SCREEN: return "SLEEP SCREEN";
+    case State::START_PROMPT: return "START PROMPT";
+    case State::RESUME_PROMPT: return "RESUME PROMPT";
+    case State::WAKE_ALARM: return "WAKE-UP ALARM";
+    case State::SHOWER: return "SHOWER";
+    case State::GET_READY: return "CLOTHES AND WUDU";
+    case State::WAIT_FAJR: return "WAIT FOR FAJR";
+    case State::FAJR_PRAYER: return "FAJR PRAYER";
+    case State::GYM_CLOTHES_RECHECK: return "GYM CLOTHING CHECK";
+    case State::GO_NATURE: return "GO TO NATURE";
+    case State::RELAX_TIMER: return "RELAXATION";
+    case State::RELAX_ALARM: return "RELAXATION ALARM";
+    case State::RETURN_HOME_AFTER_RELAX: return "RETURN HOME AFTER RELAXATION";
+    case State::ORG_QUESTION: return "ROOM ORGANIZATION QUESTION";
+    case State::ORG_START: return "ORGANIZE ROOM";
+    case State::MASTER_ENTRY: return "MASTERPLAN REVIEW";
+    case State::MASTER_REVIEW_GOAL: return "REVIEW LIFE GOAL";
+    case State::MASTER_REVIEW_HORIZONS: return "REVIEW HORIZONS";
+    case State::MASTER_REVIEW_HORIZON_CURRENT: return "REVIEW CURRENT HORIZON";
+    case State::MASTER_MARK_HORIZON_DONE: return "MARK HORIZON DONE";
+    case State::MASTER_MILESTONES: return "REVIEW MILESTONES";
+    case State::MASTER_WRITE_MILESTONES: return "WRITE MILESTONES";
+    case State::MASTER_REVIEW_MILESTONE_CURRENT: return "REVIEW CURRENT MILESTONE";
+    case State::MASTER_MARK_MILESTONE_DONE: return "MARK MILESTONE DONE";
+    case State::MASTER_TASKS: return "REVIEW TASK LIST";
+    case State::MASTER_WRITE_TASKS: return "WRITE TASK LIST";
+    case State::MASTER_BUILD_0: return "MASTERPLAN PREPARATION";
+    case State::MASTER_BUILD_1: return "WRITE MASTERPLAN TITLE";
+    case State::MASTER_BUILD_2: return "WRITE BIGGEST GOAL";
+    case State::MASTER_BUILD_3: return "WRITE HORIZONS";
+    case State::MASTER_BUILD_4: return "MARK CURRENT HORIZON";
+    case State::MASTER_BUILD_5: return "WRITE HORIZON MILESTONES";
+    case State::MASTER_BUILD_6: return "MARK CURRENT MILESTONE";
+    case State::MASTER_BUILD_7: return "WRITE MILESTONE TASK LIST";
+    case State::MASTER_SUCCESS: return "MASTERPLAN COMPLETE";
+    case State::MASTER_WALL_1: return "WALL PAPER 1";
+    case State::MASTER_WALL_2: return "WALL PAPER 2";
+    case State::MASTER_WALL_3: return "WALL PAPER 3";
+    case State::WORK_PRECHECK: return "WORK CUTOFF CHECK";
+    case State::WORK_START: return "START WORK";
+    case State::POMO_TIMER: return "POMODORO WORK SESSION";
+    case State::POMO_ALARM: return "POMODORO ALARM";
+    case State::POMO_BREAK: return "POMODORO BREAK";
+    case State::PRAYER_PROMPT: return "PRAYER";
+    case State::LUNCH_ASK: return "LUNCH DECISION";
+    case State::LUNCH_FOOD: return "LUNCH FOOD CHECK";
+    case State::LUNCH_COOK: return "COOK LUNCH";
+    case State::LUNCH_START_EAT: return "START LUNCH";
+    case State::LUNCH_EAT: return "EAT LUNCH";
+    case State::FLOWB_HOME_OUTSIDE: return "FLOW B LOCATION CHECK";
+    case State::FLOWB_GYM_CLOTHES: return "GYM CLOTHING CHECK";
+    case State::FLOWB_CHANGE_GYM: return "CHANGE INTO GYM CLOTHES";
+    case State::PREP_BATH: return "GO TO BATH";
+    case State::PREP_CLOTHES: return "CHANGE CLOTHES";
+    case State::GO_PARK: return "GO TO PARK";
+    case State::WAIT_GATE: return "WAIT FOR 16:30";
+    case State::CALL_ASK: return "CALL DECISION";
+    case State::CALL_TIMER: return "CALL";
+    case State::CALL_BREAK: return "CALL BREAK";
+    case State::CALL_ALARM: return "CALL END ALARM";
+    case State::CALL_AGAIN: return "SECOND CALL DECISION";
+    case State::VENUE_START: return "START GYM / LIBRARY";
+    case State::GYM_TIMER: return "GYM / LIBRARY SESSION";
+    case State::GYM_ALARM: return "SESSION ALARM";
+    case State::GYM_BREAK: return "GYM / LIBRARY BREAK";
+    case State::GYM_CONTINUE: return "CONTINUE SESSION?";
+    case State::RETURN_HOME_AFTER_GYM: return "RETURN HOME AND CHANGE";
+    case State::EVENING_HOME: return "RETURN HOME";
+    case State::EVENING_PRAY_QUESTION: return "EVENING PRAYER DECISION";
+    case State::DINNER_ASK: return "DINNER DECISION";
+    case State::DINNER_FOOD: return "DINNER FOOD CHECK";
+    case State::DINNER_COOK: return "COOK DINNER";
+    case State::DINNER_START_EAT: return "START DINNER";
+    case State::DINNER_EAT: return "EAT DINNER";
+    case State::SLEEP_STEP_1: return "SLEEP ROUTINE: ELECTRONICS";
+    case State::SLEEP_STEP_2: return "SLEEP ROUTINE: TEETH";
+    case State::SLEEP_STEP_3: return "SLEEP ROUTINE: BATHROOM";
+    case State::SLEEP_STEP_4: return "SLEEP ROUTINE: MAKE BED";
+    case State::SLEEP_STEP_5: return "SLEEP ROUTINE: DEVICE";
+    case State::SLEEP_STEP_6: return "SLEEP ROUTINE: LIGHTS";
+    case State::FINAL_PRAYER_WAIT: return "WAIT FOR FINAL PRAYER";
+    case State::DONE_SLEEP: return "SLEEP COMPLETE";
+    default: return "DAILY ROUTINE";
+  }
+}
+
+// -----------------------------------------------------------------------------
+// UART debug console (115200 baud). Commands are non-blocking and volatile.
+// Use a virtual clock for time-travel tests; it never changes the saved RTC/NVS.
+// -----------------------------------------------------------------------------
+bool isAlarmState() {
+  return wakeAlarmActive || state == State::RELAX_ALARM || state == State::POMO_ALARM ||
+         state == State::CALL_ALARM || state == State::GYM_ALARM;
+}
+
+void printUartHelp() {
+  Serial.println("\n=== DAILY PLAN DEBUG CONSOLE ===");
+  Serial.println("help                         Show this command list");
+  Serial.println("status                       State, location, progress and memory");
+  Serial.println("buttons                      Explain C and D button meanings");
+  Serial.println("clock                        Show local clock and simulation mode");
+  Serial.println("clock set YYYY-MM-DD HH:MM:SS  Set simulated local time");
+  Serial.println("clock advance <minutes>      Advance simulated clock");
+  Serial.println("test start                   Clear RAM test-day state and show START screen");
+  Serial.println("clock real                   Return to NTP/system clock (test progress stays RAM-only)");
+  Serial.println("debug reboot                 Discard test state and reboot to saved progress");
+  Serial.println("speed <1|2|5|10|30|60|300>   Set clock + countdown speed");
+  Serial.println("button C | button D          Simulate a physical button press");
+  Serial.println("next                         Finish current timer / jump to next time gate");
+  Serial.println("prayers                      Show today's prayer times and completion flags");
+  Serial.println("csv reload                   Reload all CSV files from LittleFS root");
+  Serial.println("screen                       Print the full current screen text");
+  Serial.println("lcd LINE1|LINE2              Test a two-line LCD message");
+  Serial.println("contrast <0-100>             Set LCD contrast duty");
+  Serial.println("contrast hz <1000-40000>     Set contrast PWM frequency");
+  Serial.println("freq <hz> / duty <pct>       Legacy LCD PWM controls");
+  Serial.println("pwm <hz> <pct> / on / off    Legacy LCD PWM controls");
+  Serial.println("beep [hz] [ms] or ts [s] [hz] Amplifier test tone");
+  Serial.println("relay pulse [ms] or tr [ms]  Pulse both relays together (sleep/start only)");
+  Serial.println("verbose on|off               Print full text whenever the LCD changes");
+  Serial.println("Terminal: typed echo | Backspace | Up/Down command history");
+  Serial.println("================================\n");
+}
+
+void printClockStatus() {
+  tm local{};
+  if (!getLocalTimeSafe(local)) {
+    Serial.println("[clock] Not synchronized / no valid saved time.");
+    return;
+  }
+  Serial.printf("[clock] %04d-%02d-%02d %02d:%02d:%02d | %s | speed=%ux\n",
+    local.tm_year + 1900, local.tm_mon + 1, local.tm_mday,
+    local.tm_hour, local.tm_min, local.tm_sec,
+    debugClockEnabled ? "SIMULATED" : "SYSTEM/NTP", debugSpeedFactor);
+}
+
+void printDebugStatus() {
+  tm local{};
+  Serial.println("\n--- DEVICE STATUS ---");
+  Serial.printf("State: %s (%u)\n", stateName(state).c_str(), static_cast<unsigned>(state));
+  Serial.printf("Location: %s | Activity: %s\n",
+    locationState == Location::HOME ? "HOME" : "OUTSIDE", selectedActivity().c_str());
+  printClockStatus();
+  Serial.printf("LCD: [%-16s] [%-16s]\n", lcdLines[0].c_str(), lcdLines[1].c_str());
+  Serial.printf("Test session: %s (RAM only)\n", debugSessionActive ? "ACTIVE" : "OFF");
+  uint32_t timerSeconds = 0;
+  if (timerMode == TimerMode::COUNTDOWN || timerMode == TimerMode::CLOCK_WAIT) {
+    const uint64_t elapsed = scaledElapsedMs(timerStartMs);
+    timerSeconds = elapsed >= timerDurationMs ? 0 : static_cast<uint32_t>((timerDurationMs - elapsed + 999ULL) / 1000ULL);
+  } else if (timerMode == TimerMode::COUNT_UP) {
+    timerSeconds = static_cast<uint32_t>(scaledElapsedMs(timerStartMs) / 1000ULL);
+  }
+  Serial.printf("Timer mode: %u | Remaining/elapsed: %lu s | Work sessions: %u\n",
+    static_cast<unsigned>(timerMode), static_cast<unsigned long>(timerSeconds), saved.workSessionsDone);
+  Serial.printf("Prayer done mask: 0x%02X | Calls: %u/%u\n", saved.prayerDone, saved.callsDone, Config::CALL_LIMIT);
+  Serial.printf("Daily flags: 0x%08lX | Working date: %lu\n",
+    static_cast<unsigned long>(saved.flags), static_cast<unsigned long>(saved.dateKey));
+  Serial.printf("CSV records: %u | Free heap: %lu | PSRAM free: %lu\n",
+    static_cast<unsigned>(prayerTimes.size()), static_cast<unsigned long>(ESP.getFreeHeap()),
+    static_cast<unsigned long>(ESP.getFreePsram()));
+  Serial.printf("Relays: %s | Amplifier: %s\n",
+    debugRelayPulseActive ? "DEBUG PULSE" : (wakeAlarmActive ? "WAKE SEQUENCE" : "IDLE/APP CONTROL"),
+    debugToneActive ? "DEBUG TONE" : (isAlarmState() ? "ALARM" : "IDLE"));
+  if (getLocalTimeSafe(local)) {
+    Serial.printf("Weekday: %d (0=Sun) | NTP: %s | Debug clock: %s\n",
+      local.tm_wday, wifiReady ? "connected" : "offline", debugClockEnabled ? "ON" : "OFF");
+  }
+  Serial.println("---------------------\n");
+}
+
+void printPrayerStatus() {
+  PrayerDay day{};
+  tm local{};
+  if (!getLocalTimeSafe(local) || !prayerTimes.find(makeDateKey(local), day)) {
+    Serial.println("[prayer] No data for current simulated date.");
+    return;
+  }
+  const uint16_t nowMinute = currentMinuteOfDay(local);
+  const char *names[] = {"FAJR", "DHUHR+ASR", "MAGHRIB+ISHA"};
+  for (uint8_t i = 0; i < 3; ++i) {
+    const uint16_t at = prayerMinute(i, day);
+    const bool arrived = nowMinute >= at;
+    const bool done = (saved.prayerDone & (1U << i)) != 0;
+    Serial.printf("%-13s %s | %s | %s\n", names[i], formatClock(at).c_str(),
+      arrived ? "ARRIVED" : "WAITING", done ? "DONE" : "PENDING");
+  }
+}
+
+bool parseDebugDateTime(const String &command, time_t &epoch) {
+  int year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
+  if (sscanf(command.c_str(), "clock set %d-%d-%d %d:%d:%d",
+      &year, &month, &day, &hour, &minute, &second) != 6) return false;
+  if (year < 2026 || year > 2050 || month < 1 || month > 12 || day < 1 || day > 31 ||
+      hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) return false;
+  tm target{};
+  target.tm_year = year - 1900;
+  target.tm_mon = month - 1;
+  target.tm_mday = day;
+  target.tm_hour = hour;
+  target.tm_min = minute;
+  target.tm_sec = second;
+  target.tm_isdst = -1;
+  epoch = mktime(&target);
+  if (epoch <= 0) return false;
+  tm verified{};
+  localtime_r(&epoch, &verified);
+  return verified.tm_year == year - 1900 && verified.tm_mon == month - 1 &&
+         verified.tm_mday == day && verified.tm_hour == hour &&
+         verified.tm_min == minute && verified.tm_sec == second;
+}
+
+void applyLcdContrast() {
+  const uint32_t maximum = (1UL << Config::LCD_PWM_BITS) - 1UL;
+  const uint32_t duty = lcdContrastEnabled
+      ? (static_cast<uint32_t>(lcdContrastPercent) * maximum) / 100UL : 0UL;
+  pwmWriteDuty(Config::LCD_CONTRAST, LCD_PWM_CHANNEL, duty);
+}
+
+void jumpToNextTimeGate() {
+  if (state == State::WAKE_ALARM && wakeAlarmActive) {
+    const uint32_t stageMs = Config::WAKE_STAGE_MINUTES * 60UL * 1000UL;
+    wakeStageStartMs = millis() - (stageMs / debugSpeedFactor) - 2UL;
+    Serial.println("[next] Wake-up escalation advanced by one stage.");
+    return;
+  }
+  if (isAlarmState()) {
+    Serial.println("[next] Acknowledging the active alarm with simulated D.");
+    handleButton(Button::D);
+    return;
+  }
+  tm local{};
+  if (!getLocalTimeSafe(local)) {
+    Serial.println("[next] Clock is not valid.");
+    return;
+  }
+
+  if (timerMode == TimerMode::COUNTDOWN || timerMode == TimerMode::CLOCK_WAIT) {
+    const uint32_t realDuration = (timerDurationMs / debugSpeedFactor) + 2UL;
+    timerStartMs = millis() - realDuration;
+    Serial.println("[next] Current countdown completed.");
+    return;
+  }
+  if (timerMode == TimerMode::COUNT_UP) {
+    Serial.println("[next] Completing the current manual step with simulated D press.");
+    handleButton(Button::D);
+    return;
+  }
+  if (state == State::WAIT_GATE) {
+    setDebugClockEpoch(gateEpoch);
+    Serial.println("[next] Clock jumped to 16:30 gate.");
+    return;
+  }
+
+  PrayerDay day{};
+  if (!prayerTimes.find(makeDateKey(local), day)) {
+    Serial.println("[next] No prayer data for this date.");
+    return;
+  }
+  time_t targetEpoch = 0;
+  tm target = local;
+  if (state == State::WAIT_FAJR ||
+      (state == State::START_PROMPT && bootedBeforeFajr && !flagSet(PF_DAY_STARTED))) {
+    target.tm_hour = day.fajrMinute / 60;
+    target.tm_min = day.fajrMinute % 60;
+    target.tm_sec = 0;
+    targetEpoch = mktime(&target);
+  } else if (state == State::SLEEP_SCREEN) {
+    target.tm_hour = day.fajrMinute / 60;
+    target.tm_min = day.fajrMinute % 60;
+    target.tm_sec = 0;
+    targetEpoch = mktime(&target) - Config::START_BEFORE_FAJR * 60UL;
+  } else if (state == State::FINAL_PRAYER_WAIT) {
+    const uint16_t nowMinute = currentMinuteOfDay(local);
+    uint16_t bestMinute = 1441;
+    for (uint8_t i = 0; i < 3; ++i) {
+      if (!(saved.prayerDone & (1U << i))) {
+        uint16_t candidate = prayerMinute(i, day);
+        if (candidate > nowMinute && candidate < bestMinute) bestMinute = candidate;
+      }
+    }
+    if (bestMinute <= 1440) {
+      target.tm_hour = bestMinute / 60;
+      target.tm_min = bestMinute % 60;
+      target.tm_sec = 0;
+      targetEpoch = mktime(&target);
+    }
+  }
+  if (targetEpoch > nowEpoch()) {
+    setDebugClockEpoch(targetEpoch);
+    Serial.println("[next] Clock moved to the next scheduled time gate.");
+  } else {
+    Serial.println("[next] No future time gate for the current state. Use BUTTON D/C.");
+  }
+}
+
+void processUartCommand(String command) {
+  command.trim();
+  if (!command.length()) return;
+  String lower = command;
+  lower.toLowerCase();
+
+  if (lower == "help" || lower == "?") {
+    printUartHelp();
+  } else if (lower == "buttons") {
+    Serial.println("D = YES, DONE, CONTINUE or CONFIRM.");
+    Serial.println("C = NO or the alternative answer.");
+    Serial.println("Food question exception: C = I HAVE FOOD; D = I MUST COOK.");
+  } else if (lower == "status" || lower == "test") {
+    printDebugStatus();
+  } else if (lower == "clock") {
+    printClockStatus();
+  } else if (lower.startsWith("clock set ")) {
+    time_t epoch = 0;
+    if (!parseDebugDateTime(lower, epoch)) {
+      Serial.println("Usage: clock set YYYY-MM-DD HH:MM:SS");
+    } else {
+      setDebugClockEpoch(epoch);
+      Serial.println("[clock] Simulated local clock set.");
+      printClockStatus();
+    }
+  } else if (lower == "debug reboot") {
+    Serial.println("[debug] Rebooting; RAM-only test progress will be discarded.");
+    Serial.flush();
+    delay(100);
+    ESP.restart();
+  } else if (lower == "test start") {
+    tm local{};
+    if (!getLocalTimeSafe(local)) {
+      Serial.println("[test] Set a valid clock first: clock set YYYY-MM-DD HH:MM:SS");
+    } else {
+      debugSessionActive = true;
+      PrayerDay testDay{};
+      bootedBeforeFajr = prayerTimes.find(makeDateKey(local), testDay) &&
+                         currentMinuteOfDay(local) < testDay.fajrMinute;
+      resetDailyState(makeDateKey(local));
+      transition(State::START_PROMPT);
+      Serial.println("[test] Fresh RAM-only test day. Press D or inject: button D.");
+    }
+  } else if (lower == "clock real") {
+    changeDebugSpeed(1);
+    debugClockEnabled = false;
+    Serial.println("[clock] Returned to the ESP32 system/NTP clock. Test progress remains RAM-only until reboot.");
+    printClockStatus();
+  } else if (lower.startsWith("clock advance ")) {
+    long minutes = lower.substring(14).toInt();
+    if (minutes <= 0 || minutes > 525600) {
+      Serial.println("Usage: clock advance <positive minutes>");
+    } else {
+      setDebugClockEpoch(nowEpoch() + static_cast<time_t>(minutes) * 60);
+      Serial.printf("[clock] Advanced %ld minute(s).\n", minutes);
+      printClockStatus();
+    }
+  } else if (lower.startsWith("speed ")) {
+    long value = lower.substring(6).toInt();
+    if (value != 1 && value != 2 && value != 5 && value != 10 && value != 30 && value != 60 && value != 300) {
+      Serial.println("Allowed speeds: 1, 2, 5, 10, 30, 60, 300");
+    } else {
+      setDebugClockEpoch(nowEpoch());
+      changeDebugSpeed(static_cast<uint16_t>(value));
+      Serial.printf("[debug] Time and countdown speed set to %ldx.\n", value);
+      printClockStatus();
+    }
+  } else if (lower == "button c" || lower == "press c") {
+    debugSessionActive = true;
+    Serial.println("[button] Simulated C press.");
+    handleButton(Button::C);
+  } else if (lower == "button d" || lower == "press d") {
+    debugSessionActive = true;
+    Serial.println("[button] Simulated D press.");
+    handleButton(Button::D);
+  } else if (lower == "next") {
+    debugSessionActive = true;
+    jumpToNextTimeGate();
+  } else if (lower == "prayers") {
+    printPrayerStatus();
+  } else if (lower == "csv reload") {
+    const bool ok = prayerTimes.load();
+    Serial.printf("[prayer] Reload %s; %u date(s) available.\n", ok ? "OK" : "FAILED",
+                  static_cast<unsigned>(prayerTimes.size()));
+  } else if (lower == "screen") {
+    Serial.printf("[screen] %s\n", currentMessage.c_str());
+  } else if (lower.startsWith("lcd ")) {
+    String payload = command.substring(4);
+    int split = payload.indexOf('|');
+    if (split < 0) {
+      Serial.println("Usage: lcd LINE1|LINE2");
+    } else {
+      String first = payload.substring(0, split);
+      String second = payload.substring(split + 1);
+      currentMessage = first + " / " + second;
+      setLcdRows(first, second);
+      Serial.println("[lcd] Test text displayed (16 columns per row).");
+    }
+  } else if (lower.startsWith("pwm ")) {
+    unsigned long frequency = 0;
+    int percent = -1;
+    if (sscanf(lower.c_str(), "pwm %lu %d", &frequency, &percent) != 2 ||
+        frequency < 1000 || frequency > 40000 || percent < 0 || percent > 100) {
+      Serial.println("Usage: pwm <1000..40000 Hz> <0..100 percent>");
+    } else {
+      uint32_t actual = pwmChangeFrequencyCompat(Config::LCD_CONTRAST, LCD_PWM_CHANNEL,
+          static_cast<uint32_t>(frequency), Config::LCD_PWM_BITS);
+      if (actual == 0) Serial.println("[lcd] PWM frequency change failed.");
+      else {
+        lcdContrastFrequency = actual;
+        lcdContrastPercent = static_cast<uint8_t>(percent);
+        lcdContrastEnabled = true;
+        applyLcdContrast();
+        Serial.println("[lcd] PWM settings applied.");
+      }
+    }
+  } else if (lower.startsWith("freq ")) {
+    long frequency = lower.substring(5).toInt();
+    if (frequency < 1000 || frequency > 40000) {
+      Serial.println("Frequency must be 1000..40000 Hz.");
+    } else {
+      uint32_t actual = pwmChangeFrequencyCompat(Config::LCD_CONTRAST, LCD_PWM_CHANNEL,
+          static_cast<uint32_t>(frequency), Config::LCD_PWM_BITS);
+      if (actual == 0) Serial.println("[lcd] Frequency change failed.");
+      else { lcdContrastFrequency = actual; applyLcdContrast(); Serial.printf("[lcd] %lu Hz\n", static_cast<unsigned long>(actual)); }
+    }
+  } else if (lower.startsWith("duty ")) {
+    long percent = lower.substring(5).toInt();
+    if (percent < 0 || percent > 100) Serial.println("Duty must be 0..100 percent.");
+    else { lcdContrastPercent = static_cast<uint8_t>(percent); lcdContrastEnabled = true; applyLcdContrast(); Serial.printf("[lcd] %u%%\n", lcdContrastPercent); }
+  } else if (lower == "on") {
+    lcdContrastEnabled = true; applyLcdContrast(); Serial.println("[lcd] Contrast PWM ON.");
+  } else if (lower == "off") {
+    lcdContrastEnabled = false; applyLcdContrast(); Serial.println("[lcd] Contrast PWM OFF.");
+  } else if (lower == "ts" || lower.startsWith("ts ")) {
+    float seconds = 0.01f;
+    unsigned long frequency = 1000;
+    if (lower != "ts") {
+      int parsed = sscanf(lower.c_str(), "ts %f %lu", &seconds, &frequency);
+      if (parsed < 1) seconds = 0.01f;
+      if (parsed < 2) frequency = 1000;
+    }
+    int durationMs = static_cast<int>(seconds * 1000.0f + 0.5f);
+    if (isAlarmState() || debugToneActive) Serial.println("[audio] Refused while an application alarm is active.");
+    else if (durationMs < 10 || durationMs > 10000 || frequency < 100 || frequency > 5000) {
+      Serial.println("Usage: ts [0.01..10 seconds] [100..5000 Hz]");
+    } else {
+      speakerTone(static_cast<uint16_t>(frequency));
+      debugToneActive = true;
+      debugToneStopMillis = millis() + static_cast<uint32_t>(durationMs);
+      Serial.printf("[audio] %lu Hz for %d ms\n", frequency, durationMs);
+    }
+  } else if (lower == "tr" || lower.startsWith("tr ")) {
+    int duration = 300;
+    if (lower != "tr") sscanf(lower.c_str(), "tr %d", &duration);
+    if ((state != State::SLEEP_SCREEN && state != State::START_PROMPT) || isAlarmState() || debugRelayPulseActive) {
+      Serial.println("[relay] TR test allowed only on SLEEP/START screen.");
+    } else if (duration < 50 || duration > 2000) {
+      Serial.println("Usage: tr [50..2000 ms]");
+    } else {
+      wakeLight(true); debugRelayPulseActive = true;
+      debugRelayPulseStopMillis = millis() + static_cast<uint32_t>(duration);
+      Serial.println("[relay] Both relays pulsed together.");
+    }
+  } else if (lower.startsWith("contrast hz ")) {
+    long frequency = lower.substring(12).toInt();
+    if (frequency < 1000 || frequency > 40000) {
+      Serial.println("Contrast frequency must be 1000..40000 Hz.");
+    } else {
+      const uint32_t actual = pwmChangeFrequencyCompat(Config::LCD_CONTRAST, LCD_PWM_CHANNEL,
+          static_cast<uint32_t>(frequency), Config::LCD_PWM_BITS);
+      if (actual == 0) Serial.println("[lcd] Frequency change failed.");
+      else {
+        lcdContrastFrequency = actual;
+        applyLcdContrast();
+        Serial.printf("[lcd] Contrast PWM: %lu Hz.\n", static_cast<unsigned long>(actual));
+      }
+    }
+  } else if (lower.startsWith("contrast ")) {
+    long percent = lower.substring(9).toInt();
+    if (percent < 0 || percent > 100) {
+      Serial.println("Contrast duty must be 0..100 percent.");
+    } else {
+      lcdContrastPercent = static_cast<uint8_t>(percent);
+      applyLcdContrast();
+      Serial.printf("[lcd] Contrast duty: %u%% at %lu Hz.\n", lcdContrastPercent,
+                    static_cast<unsigned long>(lcdContrastFrequency));
+    }
+  } else if (lower.startsWith("beep")) {
+    if (isAlarmState() || debugToneActive) {
+      Serial.println("[audio] Refused: an application alarm/audio pattern is active.");
+    } else {
+      int frequency = 1000;
+      int duration = 250;
+      int parsed = sscanf(lower.c_str(), "beep %d %d", &frequency, &duration);
+      (void)parsed;
+      if (frequency < 100 || frequency > 5000 || duration < 50 || duration > 10000) {
+        Serial.println("Usage: beep [100..5000 Hz] [50..10000 ms]");
+      } else {
+        speakerTone(static_cast<uint16_t>(frequency));
+        debugToneActive = true;
+        debugToneStopMillis = millis() + static_cast<uint32_t>(duration);
+        Serial.printf("[audio] %d Hz for %d ms.\n", frequency, duration);
+      }
+    }
+  } else if (lower.startsWith("relay pulse")) {
+    int duration = 300;
+    sscanf(lower.c_str(), "relay pulse %d", &duration);
+    if ((state != State::SLEEP_SCREEN && state != State::START_PROMPT) || isAlarmState() || debugRelayPulseActive) {
+      Serial.println("[relay] Pulse allowed only on SLEEP/START screen while app outputs are idle.");
+    } else if (duration < 50 || duration > 2000) {
+      Serial.println("Usage: relay pulse [50..2000 ms]");
+    } else {
+      wakeLight(true); // Both relay outputs are deliberately driven together.
+      debugRelayPulseActive = true;
+      debugRelayPulseStopMillis = millis() + static_cast<uint32_t>(duration);
+      Serial.printf("[relay] Both relays ON for %d ms.\n", duration);
+    }
+  } else if (lower == "verbose on") {
+    uartScreenTrace = true;
+    Serial.println("[uart] Full LCD messages will be mirrored here.");
+  } else if (lower == "verbose off") {
+    uartScreenTrace = false;
+    Serial.println("[uart] LCD mirroring disabled.");
+  } else {
+    Serial.println("Unknown command. Type HELP.");
+  }
+}
+
+void redrawUartInputLine() {
+  Serial.print("\r> ");
+  Serial.print(uartLineBuffer);
+  Serial.print("\x1b[K");
+}
+
+void rememberUartCommand(const char *command) {
+  if (!command || !command[0]) return;
+  if (uartHistoryCount > 0) {
+    uint8_t previous = (uartHistoryNext + UART_HISTORY_SIZE - 1) % UART_HISTORY_SIZE;
+    if (strcmp(uartHistory[previous], command) == 0) return;
+  }
+  strncpy(uartHistory[uartHistoryNext], command, sizeof(uartHistory[0]) - 1);
+  uartHistory[uartHistoryNext][sizeof(uartHistory[0]) - 1] = '\0';
+  uartHistoryNext = (uartHistoryNext + 1) % UART_HISTORY_SIZE;
+  if (uartHistoryCount < UART_HISTORY_SIZE) ++uartHistoryCount;
+}
+
+void recallUartHistory(int direction) {
+  if (uartHistoryCount == 0) return;
+  if (direction < 0) {
+    if (uartHistoryOffset < 0) {
+      strncpy(uartDraft, uartLineBuffer, sizeof(uartDraft) - 1);
+      uartDraft[sizeof(uartDraft) - 1] = '\0';
+      uartHistoryOffset = 0;
+    } else if (uartHistoryOffset + 1 < static_cast<int8_t>(uartHistoryCount)) {
+      ++uartHistoryOffset;
+    }
+  } else {
+    if (uartHistoryOffset < 0) return;
+    if (uartHistoryOffset == 0) {
+      uartHistoryOffset = -1;
+      strncpy(uartLineBuffer, uartDraft, sizeof(uartLineBuffer) - 1);
+      uartLineBuffer[sizeof(uartLineBuffer) - 1] = '\0';
+    } else {
+      --uartHistoryOffset;
+    }
+  }
+  if (uartHistoryOffset >= 0) {
+    int index = static_cast<int>(uartHistoryNext) - 1 - uartHistoryOffset;
+    while (index < 0) index += UART_HISTORY_SIZE;
+    strncpy(uartLineBuffer, uartHistory[index], sizeof(uartLineBuffer) - 1);
+    uartLineBuffer[sizeof(uartLineBuffer) - 1] = '\0';
+  }
+  uartLineLength = static_cast<uint8_t>(strlen(uartLineBuffer));
+  redrawUartInputLine();
+}
+
+void submitUartLine() {
+  Serial.println();
+  uartLineBuffer[uartLineLength] = '\0';
+  rememberUartCommand(uartLineBuffer);
+  uartHistoryOffset = -1;
+  uartDraft[0] = '\0';
+  processUartCommand(String(uartLineBuffer));
+  uartLineLength = 0;
+  uartLineBuffer[0] = '\0';
+  Serial.print("> ");
+}
+
+void serviceUartConsole() {
+  while (Serial.available() > 0) {
+    const char c = static_cast<char>(Serial.read());
+
+    // ANSI/VT100 escape sequences from terminal arrow keys.
+    if (uartEscapeState == 1) {
+      if (c == '[') uartEscapeState = 2;
+      else if (c == 'O') uartEscapeState = 3; // SS3 mode used by some terminals.
+      else uartEscapeState = 0;
+      continue;
+    }
+    if (uartEscapeState == 2 || uartEscapeState == 3) {
+      if (c == 'A') recallUartHistory(-1);       // Arrow Up
+      else if (c == 'B') recallUartHistory(1);   // Arrow Down
+      uartEscapeState = 0;
+      continue;
+    }
+    if (c == 0x1B) {
+      uartEscapeState = 1;
+      continue;
+    }
+
+    if (c == '\r') {
+      submitUartLine();
+      uartIgnoreNextLineFeed = true;
+      continue;
+    }
+    if (c == '\n') {
+      if (uartIgnoreNextLineFeed) {
+        uartIgnoreNextLineFeed = false;
+        continue;
+      }
+      submitUartLine();
+      continue;
+    }
+    uartIgnoreNextLineFeed = false;
+
+    if (c == '\b' || c == 127) {
+      uartHistoryOffset = -1;
+      if (uartLineLength > 0) {
+        --uartLineLength;
+        uartLineBuffer[uartLineLength] = '\0';
+        Serial.print("\b \b");
+      }
+    } else if (c == 21) { // Ctrl+U clears the current input line.
+      uartLineLength = 0;
+      uartLineBuffer[0] = '\0';
+      uartHistoryOffset = -1;
+      Serial.print("\r> \x1b[K");
+    } else if (c >= 32 && c <= 126) {
+      if (uartLineLength < sizeof(uartLineBuffer) - 1) {
+        uartHistoryOffset = -1;
+        uartLineBuffer[uartLineLength++] = c;
+        uartLineBuffer[uartLineLength] = '\0';
+        Serial.write(static_cast<uint8_t>(c)); // Local echo.
+      } else {
+        Serial.write(static_cast<uint8_t>('\a'));
+      }
+    }
+  }
+
+  if (debugToneActive && static_cast<int32_t>(millis() - debugToneStopMillis) >= 0) {
+    debugToneActive = false;
+    if (!isAlarmState()) speakerStop();
+    Serial.println("[audio] Debug tone stopped.");
+  }
+  if (debugRelayPulseActive && static_cast<int32_t>(millis() - debugRelayPulseStopMillis) >= 0) {
+    debugRelayPulseActive = false;
+    wakeLight(false);
+    Serial.println("[relay] Both relays OFF.");
+  }
+}
+
+void updateTimerAndClock() {
+  tm local{};
+  if (!getLocalTimeSafe(local)) return;
+
+  if (state == State::SLEEP_SCREEN) {
+    PrayerDay day{};
+    if (prayerTimes.find(makeDateKey(local), day)) {
+      uint16_t nowMinute = currentMinuteOfDay(local);
+      int32_t secondsToFajr = static_cast<int32_t>(day.fajrMinute) * 60 -
+                              (static_cast<int32_t>(nowMinute) * 60 + local.tm_sec);
+      if (secondsToFajr <= 0) secondsToFajr += 24 * 3600;
+      uint32_t hours = secondsToFajr / 3600;
+      uint32_t minutes = (secondsToFajr % 3600) / 60;
+      if (millis() - lastTimerDisplayMs >= 10000) {
+        lastTimerDisplayMs = millis();
+        showMessage("SLEEP TILL FAJR / REMAINING: " + String(hours) + "h" + twoDigits(minutes) + "m");
+      }
+      if (secondsToFajr <= Config::START_BEFORE_FAJR * 60L) {
+        startWindowCountdown = true;
+        lastTimerDisplayMs = 0;
+        transition(State::START_PROMPT);
+        showMessage("SLEEP TILL FAJR " + String((secondsToFajr + 59) / 60) + "m / PRESS D TO START YOUR DAY");
+      }
+    } else if (millis() - lastTimerDisplayMs >= 30000) {
+      lastTimerDisplayMs = millis();
+      showMessage("NO PRAYER DATA / CHECK CSV FILE");
+    }
+  }
+
+  if (state == State::START_PROMPT && startWindowCountdown) {
+    PrayerDay windowDay{};
+    if (prayerTimes.find(makeDateKey(local), windowDay)) {
+      int32_t secondsToFajr = static_cast<int32_t>(windowDay.fajrMinute) * 60 -
+                              (static_cast<int32_t>(currentMinuteOfDay(local)) * 60 + local.tm_sec);
+      if (secondsToFajr > 0 && millis() - lastTimerDisplayMs >= 10000) {
+        lastTimerDisplayMs = millis();
+        showMessage("SLEEP TILL FAJR " + String((secondsToFajr + 59) / 60) + "m / PRESS D TO START YOUR DAY");
+      }
+    }
+  }
+
+  if (state == State::START_PROMPT && bootedBeforeFajr && !flagSet(PF_DAY_STARTED)) {
+    PrayerDay day{};
+    if (prayerTimes.find(makeDateKey(local), day) && currentMinuteOfDay(local) >= day.fajrMinute) {
+      wakeAlarmStart();
+    }
+  }
+
+  if (state == State::WAIT_FAJR) {
+    PrayerDay day{};
+    if (prayerTimes.find(makeDateKey(local), day)) {
+      if (currentMinuteOfDay(local) >= day.fajrMinute) transition(State::FAJR_PRAYER);
+      else if (millis() - lastTimerDisplayMs >= 10000) {
+        lastTimerDisplayMs = millis();
+        showMessage("WAIT " + String(day.fajrMinute - currentMinuteOfDay(local)) + "M FOR FAJR AZAN");
+      }
+    }
+  }
+
+  if (state == State::WAIT_GATE && nowEpoch() >= gateEpoch) transition(State::CALL_ASK);
+
+  if (state == State::FINAL_PRAYER_WAIT) {
+    PrayerDay day{};
+    if (prayerTimes.find(makeDateKey(local), day)) {
+      if (hasPendingArrivedPrayer()) startPrayerCheck(State::DONE_SLEEP);
+      else if (millis() - lastTimerDisplayMs >= 10000) finalPrayerWait(false);
+    } else finishSleep();
+  }
+
+  // Normal work waits for a button, but a newly arrived prayer is checked at the gap.
+  if (state == State::WORK_START && locationState == Location::HOME && hasPendingArrivedPrayer()) {
+    startPrayerCheck(State::WORK_START);
+  }
+
+  // Calendar day always resets at local midnight, regardless of current activity.
+  int32_t today = makeDateKey(local);
+  if (saved.dateKey != static_cast<uint32_t>(today)) {
+    resetDailyState(today);
+    bootedBeforeFajr = true;
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Clock, Wi-Fi and boot
+// -----------------------------------------------------------------------------
+void restoreSavedClock() {
+  time_t savedEpoch = static_cast<time_t>(saved.lastSavedEpoch);
+  if (savedEpoch > 1767225600) {
+    timeval tv{};
+    tv.tv_sec = savedEpoch;
+    tv.tv_usec = 0;
+    settimeofday(&tv, nullptr);
+    setenv("TZ", Config::POSIX_TIMEZONE, 1);
+    tzset();
+  }
+}
+
+void initializeClockAndNetwork() {
+  setenv("TZ", Config::POSIX_TIMEZONE, 1);
+  tzset();
+  restoreSavedClock();
+
+  if (strlen(WIFI_SSID) == 0) {
+    Serial.println("[wifi] No credentials configured; using saved clock if available.");
+    return;
+  }
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setHostname(Config::WIFI_HOSTNAME);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  Serial.print("[wifi] Connecting");
+  uint32_t started = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - started < 15000) {
+    delay(250);
+    Serial.print('.');
+  }
+  Serial.println();
+  wifiReady = WiFi.status() == WL_CONNECTED;
+  if (!wifiReady) {
+    Serial.println("[wifi] Connection failed; continuing with saved time.");
+    return;
+  }
+
+  Serial.printf("[wifi] Connected. IP: %s\n", WiFi.localIP().toString().c_str());
+  configTzTime(Config::POSIX_TIMEZONE, Config::NTP_1, Config::NTP_2, Config::NTP_3);
+  tm local{};
+  if (getLocalTime(&local, 12000)) {
+    clockReady = true;
+    Serial.printf("[clock] NTP synchronized: %04d-%02d-%02d %02d:%02d:%02d\n",
+      local.tm_year + 1900, local.tm_mon + 1, local.tm_mday,
+      local.tm_hour, local.tm_min, local.tm_sec);
+  } else {
+    Serial.println("[clock] NTP failed; retaining saved time if present.");
+  }
+}
+
+void setupHardware() {
+  pinMode(Config::LCD_BACKLIGHT, OUTPUT);
+  digitalWrite(Config::LCD_BACKLIGHT, LOW);
+
+  digitalWrite(Config::RELAY_LEFT, HIGH);
+  digitalWrite(Config::RELAY_RIGHT, HIGH);
+  pinMode(Config::RELAY_LEFT, OUTPUT);
+  pinMode(Config::RELAY_RIGHT, OUTPUT);
+  wakeLight(false);
+
+  pinMode(Config::BUTTON_C, INPUT_PULLUP);
+  pinMode(Config::BUTTON_D, INPUT_PULLUP);
+
+  pinMode(Config::SPEAKER, OUTPUT);
+  digitalWrite(Config::SPEAKER, LOW);
+
+  lcd.begin(16, 2);
+  if (!pwmAttachPin(Config::LCD_CONTRAST, LCD_PWM_CHANNEL, Config::LCD_PWM_HZ, Config::LCD_PWM_BITS)) {
+    Serial.println("[display] Contrast PWM initialization failed.");
+  }
+  const uint32_t maxDuty = (1UL << Config::LCD_PWM_BITS) - 1;
+  pwmWriteDuty(Config::LCD_CONTRAST, LCD_PWM_CHANNEL,
+               (Config::LCD_CONTRAST_PERCENT * maxDuty) / 100);
+  lcd.clear();
+  showMessage("DAILY PLAN / STARTING...");
+}
+
+void setupFilesystem() {
+  if (!LittleFS.begin(false)) {
+    Serial.println("[fs] LittleFS mount failed.");
+    showMessage("FILESYSTEM ERROR / PRAYER CSV UNAVAILABLE");
+    return;
+  }
+  prayerTimes.load();
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(150);
+  setupHardware();
+
+  preferences.begin("daily-plan", false);
+  bool loaded = loadProgress();
+  if (loaded) restoreSavedClock();
+  setupFilesystem();
+  initializeClockAndNetwork();
+
+  tm local{};
+  if (getLocalTimeSafe(local)) {
+    clockReady = true;
+    int32_t today = makeDateKey(local);
+    if (!loaded || saved.dateKey != static_cast<uint32_t>(today)) resetDailyState(today);
+  }
+
+  PrayerDay todayPrayer{};
+  bool todayHasPrayer = getTodayPrayerDay(todayPrayer);
+  tm nowLocal{};
+  if (getLocalTimeSafe(nowLocal) && todayHasPrayer) {
+    uint16_t nowMinute = currentMinuteOfDay(nowLocal);
+    bootedBeforeFajr = nowMinute < todayPrayer.fajrMinute;
+    bool insideStartWindow = nowMinute + Config::START_BEFORE_FAJR >= todayPrayer.fajrMinute ||
+                             nowMinute >= todayPrayer.fajrMinute;
+    if (hasAnyProgress() && insideStartWindow) {
+      recoveryState = static_cast<State>(saved.state);
+      recoveryNextD = static_cast<State>(saved.nextD);
+      saved.interruptedState = static_cast<uint16_t>(recoveryState);
+      saved.interruptedNextD = static_cast<uint16_t>(recoveryNextD);
+      transition(State::RESUME_PROMPT);
+    } else if (nowMinute + Config::START_BEFORE_FAJR < todayPrayer.fajrMinute) {
+      transition(State::SLEEP_SCREEN);
+    } else {
+      transition(State::START_PROMPT);
+    }
+  } else {
+    transition(State::START_PROMPT);
+    showMessage("TIME OR PRAYER CSV / NOT AVAILABLE - CHECK SETUP");
+  }
+
+  Serial.println("\nDaily Plan Assistant V4 firmware initialized.");
+  Serial.printf("Buttons: C=GPIO %u, D=GPIO %u\n", Config::BUTTON_C, Config::BUTTON_D);
+  Serial.printf("Wake relays: GPIO %u + GPIO %u (active LOW, parallel control)\n",
+                Config::RELAY_LEFT, Config::RELAY_RIGHT);
+  Serial.printf("Audio tone output: GPIO %u\n", Config::SPEAKER);
+  Serial.printf("Prayer dates loaded: %u\n", static_cast<unsigned>(prayerTimes.size()));
+  Serial.println("[uart] Debug console ready at 115200 baud. Type HELP.");
+  printUartHelp();
+  Serial.print("> ");
+}
+
+void loop() {
+  serviceUartConsole();
+  Button button = readButton();
+  if (button != Button::NONE) handleButton(button);
+
+  if (state == State::WAKE_ALARM) updateWakeAlarm();
+  else if (state == State::RELAX_ALARM || state == State::POMO_ALARM ||
+           state == State::CALL_ALARM || state == State::GYM_ALARM) runAlarmPattern();
+  updateTimer();
+  updateTimerAndClock();
+  refreshDisplayIfNeeded();
+
+  // Work-over message: remain visible briefly before going to gym/library.
+  if (state == State::WORK_PRECHECK && timerMode == TimerMode::CLOCK_WAIT &&
+      scaledElapsedMs(timerStartMs) >= timerDurationMs) {
+    timerMode = TimerMode::NONE;
+    startGymLibrary();
+  }
+
+  // The relay outputs and amplifier tone output must never be left enabled while idle.
+  if (state == State::SLEEP_SCREEN || state == State::START_PROMPT || state == State::RESUME_PROMPT) {
+    if (!wakeAlarmActive && !debugRelayPulseActive) {
+      wakeLight(false);
+      if (!debugToneActive) speakerStop();
+    }
+  }
+
+  delay(2); // Short scheduler yield; no routine timing is implemented with delay().
+}

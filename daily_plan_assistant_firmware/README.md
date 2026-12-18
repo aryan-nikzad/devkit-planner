@@ -1,0 +1,182 @@
+# Daily Plan Assistant — ESP32-S3 Firmware
+
+Firmware for the V4 Daily Plan Assistant on an ESP32-S3-WROOM-1-N16R8 board.
+
+## Hardware configuration
+
+| Function | GPIO | Configuration |
+|---|---:|---|
+| LCD RS / EN | 17 / 18 | HD44780, 16×2 |
+| LCD D4–D7 | 16 / 15 / 7 / 6 | 4-bit interface |
+| LCD backlight | 5 | Active LOW based on the hardware test sketch |
+| LCD contrast | 4 | 36 kHz PWM, 10-bit, default 40% |
+| Button C | 9 | `INPUT_PULLUP`, pressed = LOW |
+| Button D | 10 | `INPUT_PULLUP`, pressed = LOW |
+| Audio / amplifier AUX | 1 | PWM tone output; amplifier input only |
+| Wake relay left | 2 | Active LOW |
+| Wake relay right | 42 | Active LOW; driven at the same time as left |
+
+Both wake relays are a redundant pair and are always switched together by the application. Do not wire one relay to a different function.
+
+## LCD presentation
+
+The display is a physical 16-column × 2-row HD44780. Character size is fixed by the LCD hardware; the firmware cannot enlarge the font while retaining two rows. Instead, routine screens use plain-language wording and clear button hints. Long explanatory wording is retained in the source and can be inspected with the UART `screen` command or mirrored with `verbose on`.
+
+The LCD no longer horizontally scrolls long prompts. Each row is fitted to 16 columns. Timer screens use a short activity title on row 1 and the remaining time on row 2.
+
+## Prayer database
+
+The current 2026 CSV is placed directly in `data/prayer2026.csv`. PlatformIO packages files in `data/` into LittleFS root. The firmware scans that root for every `.csv` file and reads `Date`, `Fajr`, `Dhuhr`, and `Maghrib` by header name. All other columns are ignored.
+
+To add a later year, place another CSV directly in `data/`, for example `data/prayer2027.csv`, then run `pio run -t uploadfs`. Do not put yearly CSV files in a nested directory.
+
+The root-level layout is intentional: it avoids the nested-path error observed with the earlier filesystem upload.
+
+## Wi-Fi setup
+
+1. Copy `include/secrets.example.h` to `include/secrets.h`.
+2. Enter the Wi-Fi SSID and password in `include/secrets.h`.
+3. Keep `secrets.h` private. It is ignored by `.gitignore` and is not included in the release ZIP.
+
+Timezone is Iran Standard Time (UTC+03:30). NTP uses `pool.ntp.org`, `time.google.com` and `time.cloudflare.com`.
+
+## Build and upload on Ubuntu
+
+From the project directory:
+
+```bash
+pio run
+pio run -t upload --upload-port /dev/ttyACM0
+pio run -t uploadfs --upload-port /dev/ttyACM0
+pio device monitor -p /dev/ttyACM0 -b 115200
+```
+
+The custom 16 MB partition table labels the LittleFS partition `spiffs`. This label is required by the Arduino-ESP32 LittleFS default mount lookup; the filesystem itself remains LittleFS. The PlatformIO configuration declares 16 MB flash and 8 MB OPI PSRAM for the N16R8 module.
+
+## UART debug console
+
+Open the serial monitor at **115200 baud**. Enter one command per line. The console is non-blocking and does not use a blocking serial read in the application loop.
+
+### Routine and state inspection
+
+| Command | Purpose |
+|---|---|
+| `help` | Show all commands |
+| `buttons` | Explain the meaning of C and D, including the food-question exception |
+| `status` | Current state, location, progress flags, counters, memory and debug mode |
+| `clock` | Show local date/time, clock source and speed |
+| `prayers` | Show today's Fajr, Dhuhr and Maghrib times, plus arrived/done state |
+| `screen` | Print the full unshortened text currently assigned to the LCD |
+| `verbose on` / `verbose off` | Mirror each full LCD message to UART |
+| `csv reload` | Reload all CSV files from LittleFS root |
+
+### Time-travel testing
+
+The debug clock is virtual, RAM-only, and never written to NVS or the system clock.
+
+| Command | Purpose |
+|---|---|
+| `clock set 2026-01-01 05:00:00` | Set a simulated local date and time |
+| `clock advance 15` | Advance simulated time by 15 minutes |
+| `test start` | Clear the RAM-only test day and show the start screen at the current simulated time |
+| `speed 1` | Normal speed |
+| `speed 2`, `5`, `10`, `30`, `60`, `300` | Accelerate virtual time and application countdowns |
+| `clock real` | Leave simulation and return to the ESP32 system/NTP clock at 1×; test state stays volatile |
+| `debug reboot` | Discard RAM-only test state and reboot to the last real NVS progress |
+| `next` | Finish the active countdown, advance a wake-up stage, acknowledge an active alarm, or jump to the next supported clock gate |
+| `button C` / `button D` | Inject a simulated button press into the same handler used by the physical buttons |
+
+Example test session (Flow A):
+
+```text
+clock set 2026-01-01 05:00:00
+test start
+prayers
+button D
+status
+```
+
+For Flow B or C, set the simulated clock to `16:25:00` or `19:00:00`, run `test start`, then `button D`. To test the Fajr wake alarm, set the clock to one minute before Fajr, run `test start`, then `next`.
+
+`speed 60` means one simulated minute passes in approximately one real second. It accelerates both the virtual clock and countdown timers. The 0.5-second relay blink and short user-interface debounce remain real-time.
+
+`next` advances timers and known clock gates; ordinary yes/no prompts should be answered with `button C` or `button D`. On a meal stopwatch, `next` simulates D to finish the manual meal step.
+
+### Hardware diagnostics
+
+| Command | Purpose |
+|---|---|
+| `lcd HELLO|WORLD` | Display two custom LCD test rows |
+| `contrast 40` | Set contrast duty to 40% |
+| `contrast hz 36000` | Set contrast PWM frequency |
+| `freq 36000` / `duty 40` / `pwm 36000 40` | Legacy PWM aliases from the previous test sketch |
+| `on` / `off` | Enable or disable LCD contrast PWM |
+| `beep 1000 250` | Generate a 1 kHz tone for 250 ms through the amplifier input |
+| `ts 0.5 1000` | Legacy speaker-test syntax: 0.5 seconds at 1 kHz |
+| `relay pulse 300` | Pulse both redundant relays together for 300 ms |
+| `tr 300` | Legacy relay-test alias; both relays pulse together, never separately |
+
+Safety gates:
+
+- `beep` and `ts` are refused while an application alarm/audio pattern is active.
+- `relay pulse` and `tr` are allowed only on the sleep or start screen, with the application outputs idle. Both relay GPIOs are activated together and released together.
+- Debug clock, speed, UART button presses and the temporary screen test are not persisted. Reboot returns to the real clock/NTP behavior and saved daily state.
+
+## Audio notes
+
+GPIO 1 provides the same PWM tone output as the old hardware test sketch and feeds the amplifier AUX/line input. The regular alarm is a repeating `DI-DI-DI-DI` tone. The final wake-up stage currently uses a generated melody; it does not play a recorded audio file because no file player or audio decoder was supplied.
+
+## First-use checklist
+
+1. Verify the LCD text fits and the contrast is readable.
+2. Use `button C` and `button D` to check simulated input before relying on physical buttons.
+3. Use `status` and `prayers` to inspect clock and CSV data.
+4. Use `beep 1000 250` to verify the amplifier path.
+5. Keep real relay loads disconnected during initial diagnostics. Use `relay pulse 300` to confirm both relays activate together.
+6. Use virtual clock tests before trusting the daily schedule unattended.
+
+The old test sketch performed relay and speaker tests automatically on boot. This firmware does not automatically energize relays or play audio on startup.
+
+## Validation
+
+The source passes native C++11 syntax checks against local Arduino API stubs for both Arduino-ESP32 LEDC 2.x and 3.x compatibility branches. The LCD formatter was also checked to ensure the tested prompt rows do not exceed 16 characters. These checks are not a substitute for a real PlatformIO target build or testing the physical board.
+
+## LCD text layout
+
+The physical display is a fixed 16-column by 2-row HD44780. Character size cannot be enlarged through software on this module, so routine prompts are converted to short two-row labels rather than horizontally scrolled. Each row is constrained to 16 characters. The full original wording remains available through `screen` or `verbose on` in UART. Meal stopwatches show elapsed/recommended time (for example `12m/25m`), countdowns show `MM:SS LEFT`, and call breaks show both the remaining time and the D-to-end action.
+
+## Safe simulation session
+
+The first command that changes simulated time, speed, or routine state enters a RAM-only UART test session. During that session, routine checkpoints are **not written to NVS**, and the real saved timestamp is not replaced by a simulated timestamp. This prevents test runs from corrupting the real day's saved progress. `clock real` returns to the real system clock but keeps the current test progress volatile. Use `debug reboot` (or physically reset the board) to discard the simulated session and reload the last real saved state from NVS.
+
+## UART terminal editing (V3 update)
+
+The serial console now behaves like a small interactive terminal at 115200 baud:
+
+- Characters are echoed immediately as they are typed.
+- Backspace deletes the last character.
+- **Arrow Up** recalls the previous command; repeated presses move further back through the last 10 commands.
+- **Arrow Down** moves forward through history and restores the draft that was being typed.
+- Enter executes the command and displays a new `> ` prompt.
+- `Ctrl+U` clears the current input line.
+
+Command history is held in RAM and is cleared on reset. The line editor recognizes ANSI/VT100 arrow-key sequences (CSI and SS3 forms). Use a terminal monitor that forwards those sequences, such as PlatformIO Device Monitor.
+
+The `buttons` command prints the global button rules. In general, D means yes/done/continue and C means no/alternate answer. The food question is the exception: C means food is already available; D means cooking is required.
+
+## LCD wording (V3 update)
+
+The LCD still uses exactly 16 columns × 2 rows, but routine prompts now use plain words rather than internal shorthand. Each prompt identifies the real-world action or question on the first row and explains the required button choice or completion action on the second row. Examples:
+
+| First row | Second row |
+|---|---|
+| `Tidy your room?` | `C=Yes D=No` |
+| `Have your plan?` | `D=Review C=Make` |
+| `Are you at home?` | `D=Home C=Outside` |
+| `Food ready?` | `C=Have D=Cook` |
+| `Can you pray?` | `D=Pray C=Ghusl` |
+| `Pray Dhuhr, Asr` | `D when finished` |
+| `Start eating now` | `D = Started` |
+| `Focus on work` | `Time left 25:00` |
+
+Timers use understandable activity names (for example `Focus on work`, `Take a break`, `Phone call`, `Do your workout`, and `Read your book`) rather than internal state names. Meal stopwatches show elapsed time against the recommended target. The full original instruction remains available using `screen` and `verbose on`.
