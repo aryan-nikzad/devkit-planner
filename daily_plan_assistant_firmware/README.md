@@ -113,7 +113,7 @@ For Flow B or C, set the simulated clock to `16:25:00` or `19:00:00`, run `test 
 | `backlight on` / `backlight off` | Enable or disable the active-LOW backlight |
 | `backlight hz 5000` | Set backlight PWM frequency |
 | `volume 20` | Set speaker/AUX signal amplitude (0–100%) |
-| `beep 1000 250` | Generate a 1 kHz tone for 250 ms at the current volume |
+| `beep 1000 250 20` | Generate a 1 kHz tone for 250 ms at 20% signal amplitude (third argument optional) |
 | `dididi 5000` | Repeat the short DI-DI-DI-DI pattern for 5 seconds |
 | `stop` | Stop a running debug audio test |
 | `freq 36000` / `duty 40` / `pwm 36000 40` | Legacy PWM aliases for LCD contrast |
