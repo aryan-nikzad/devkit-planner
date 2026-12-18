@@ -9,11 +9,13 @@ constexpr uint8_t LCD_D4 = 16;
 constexpr uint8_t LCD_D5 = 15;
 constexpr uint8_t LCD_D6 = 7;
 constexpr uint8_t LCD_D7 = 6;
-constexpr uint8_t LCD_BACKLIGHT = 5;
+constexpr uint8_t LCD_BACKLIGHT = 5; // Active LOW
 constexpr uint8_t LCD_CONTRAST = 4;
 constexpr uint32_t LCD_PWM_HZ = 36000;
 constexpr uint8_t LCD_PWM_BITS = 10;
 constexpr uint8_t LCD_CONTRAST_PERCENT = 40;
+constexpr uint32_t LCD_BACKLIGHT_PWM_HZ = 5000;
+constexpr uint8_t LCD_BACKLIGHT_PERCENT = 100;
 
 // Buttons are wired GPIO -> button -> GND (active LOW).
 constexpr uint8_t BUTTON_C = 9;
@@ -26,13 +28,28 @@ constexpr uint8_t RELAY_RIGHT = 42;
 
 // GPIO 1 is the existing tested PWM tone output connected to the amplifier AUX input.
 constexpr uint8_t SPEAKER = 1;
-constexpr uint8_t SPEAKER_PWM_BITS = 8;
+constexpr uint8_t SPEAKER_PWM_BITS = 10;
+constexpr uint8_t SPEAKER_VOLUME_PERCENT = 20; // Conservative AUX input amplitude; adjustable from UART.
 
 // Time and locale.
 constexpr char POSIX_TIMEZONE[] = "IRST-3:30"; // Shahrekord / Iran standard time, UTC+03:30
-constexpr char NTP_1[] = "pool.ntp.org";
-constexpr char NTP_2[] = "time.google.com";
-constexpr char NTP_3[] = "time.cloudflare.com";
+// Iran, Asia, and independent international NTP fallback groups.
+constexpr char NTP_IR_1[] = "0.ir.pool.ntp.org";
+constexpr char NTP_IR_2[] = "1.ir.pool.ntp.org";
+constexpr char NTP_IR_3[] = "2.ir.pool.ntp.org";
+constexpr char NTP_ASIA_1[] = "0.asia.pool.ntp.org";
+constexpr char NTP_ASIA_2[] = "1.asia.pool.ntp.org";
+constexpr char NTP_ASIA_3[] = "2.asia.pool.ntp.org";
+constexpr char NTP_WORLD_1[] = "time.google.com";
+constexpr char NTP_WORLD_2[] = "time.cloudflare.com";
+constexpr char NTP_WORLD_3[] = "time.windows.com";
+constexpr char NTP_WORLD_ALT_1[] = "time.apple.com";
+constexpr char NTP_WORLD_ALT_2[] = "ntp.ubuntu.com";
+constexpr char NTP_WORLD_ALT_3[] = "pool.ntp.org";
+constexpr uint8_t WIFI_RETRIES_BEFORE_PROMPT = 3;
+constexpr uint8_t NTP_ROUNDS_BEFORE_PROMPT = 3;
+constexpr uint32_t WIFI_CONNECT_TIMEOUT_MS = 12000;
+constexpr uint32_t NTP_GROUP_TIMEOUT_MS = 6000;
 constexpr char WIFI_HOSTNAME[] = "daily-plan-assistant";
 
 
