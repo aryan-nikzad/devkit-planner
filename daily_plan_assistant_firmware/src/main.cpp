@@ -3,6 +3,8 @@
 #include <LittleFS.h>
 #include <Preferences.h>
 #include <WiFi.h>
+#include <esp_sntp.h>
+#include <math.h>
 #include <time.h>
 #include <sys/time.h>
 #include <vector>
@@ -34,7 +36,10 @@ PrayerTimesStore prayerTimes;
 // Arduino-ESP32 2.x and 3.x LEDC compatibility.
 constexpr uint8_t LCD_PWM_CHANNEL = 0;
 constexpr uint8_t SPEAKER_PWM_CHANNEL = 1;
+constexpr uint8_t BACKLIGHT_PWM_CHANNEL = 2;
 bool speakerAttached = false;
+uint8_t speakerVolumePercent = Config::SPEAKER_VOLUME_PERCENT;
+uint16_t speakerCurrentFrequency = 0;
 
 bool pwmAttachPin(uint8_t pin, uint8_t channel, uint32_t frequency, uint8_t resolution) {
 #if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
@@ -96,13 +101,34 @@ void wakeLight(bool enabled) {
   digitalWrite(Config::RELAY_RIGHT, level);
 }
 
+// Apply the requested amplitude by varying PWM pulse width. The AUX input is
+// AC-coupled; this attenuates the tone's fundamental before it reaches the amp.
+void speakerApplyVolume() {
+  if (!speakerAttached || speakerCurrentFrequency == 0) return;
+  const uint32_t maxDuty = (1UL << Config::SPEAKER_PWM_BITS) - 1UL;
+  if (speakerVolumePercent == 0) {
+    pwmWriteDuty(Config::SPEAKER, SPEAKER_PWM_CHANNEL, 0);
+    return;
+  }
+
+  const float amplitude = static_cast<float>(speakerVolumePercent) / 100.0f;
+  const float dutyRatio = asinf(amplitude) / 3.14159265358979323846f;
+  uint32_t duty = static_cast<uint32_t>(dutyRatio * maxDuty + 0.5f);
+  if (duty > maxDuty / 2UL) duty = maxDuty / 2UL;
+  pwmWriteDuty(Config::SPEAKER, SPEAKER_PWM_CHANNEL, duty);
+}
+
 void speakerSilence() {
   if (speakerAttached) pwmWriteDuty(Config::SPEAKER, SPEAKER_PWM_CHANNEL, 0);
   else digitalWrite(Config::SPEAKER, LOW);
+  speakerCurrentFrequency = 0;
 }
 
 void speakerTone(uint16_t frequency) {
-  if (frequency == 0) { speakerSilence(); return; }
+  if (frequency == 0 || speakerVolumePercent == 0) {
+    speakerSilence();
+    return;
+  }
   if (!speakerAttached) {
     if (!pwmAttachPin(Config::SPEAKER, SPEAKER_PWM_CHANNEL, frequency, Config::SPEAKER_PWM_BITS)) {
       pinMode(Config::SPEAKER, OUTPUT);
@@ -111,8 +137,15 @@ void speakerTone(uint16_t frequency) {
       return;
     }
     speakerAttached = true;
+  } else if (pwmChangeFrequencyCompat(Config::SPEAKER, SPEAKER_PWM_CHANNEL,
+                                      frequency, Config::SPEAKER_PWM_BITS) == 0) {
+    speakerSilence();
+    Serial.println("[audio] PWM frequency change failed.");
+    return;
   }
-  pwmWriteToneCompat(Config::SPEAKER, SPEAKER_PWM_CHANNEL, frequency);
+
+  speakerCurrentFrequency = frequency;
+  speakerApplyVolume();
 }
 
 void speakerStop() {
@@ -121,6 +154,7 @@ void speakerStop() {
     pwmDetachPin(Config::SPEAKER, SPEAKER_PWM_CHANNEL);
     speakerAttached = false;
   }
+  speakerCurrentFrequency = 0;
   pinMode(Config::SPEAKER, OUTPUT);
   digitalWrite(Config::SPEAKER, LOW);
 }
@@ -326,6 +360,7 @@ uint16_t debugSpeedFactor = 1;
 bool uartScreenTrace = false;
 char uartLineBuffer[160] = {0};
 uint8_t uartLineLength = 0;
+uint8_t uartCursorPosition = 0;
 constexpr uint8_t UART_HISTORY_SIZE = 10;
 char uartHistory[UART_HISTORY_SIZE][160] = {{0}};
 char uartDraft[160] = {0};
@@ -336,11 +371,18 @@ uint8_t uartEscapeState = 0;
 bool uartIgnoreNextLineFeed = false;
 bool debugToneActive = false;
 uint32_t debugToneStopMillis = 0;
+bool debugDididiActive = false;
+uint32_t debugDididiStopMillis = 0;
+uint32_t debugDididiLastStepMs = 0;
+uint8_t debugDididiPatternIndex = 0;
 bool debugRelayPulseActive = false;
 uint32_t debugRelayPulseStopMillis = 0;
 uint8_t lcdContrastPercent = Config::LCD_CONTRAST_PERCENT;
 bool lcdContrastEnabled = true;
 uint32_t lcdContrastFrequency = Config::LCD_PWM_HZ;
+uint8_t lcdBacklightPercent = Config::LCD_BACKLIGHT_PERCENT;
+bool lcdBacklightEnabled = true;
+uint32_t lcdBacklightFrequency = Config::LCD_BACKLIGHT_PWM_HZ;
 
 // Button debouncing.
 struct ButtonDebouncer {
@@ -736,7 +778,7 @@ void makeCompactDisplay(const String &raw, String &first, String &second) {
     second = "D=Yes C=No";
   } else if (text.startsWith("DO YOU HAVE FOOD OR MUST YOU COOK")) {
     first = "Food ready?";
-    second = "C=I have D=Cook";
+    second = "D=Have C=Cook";
   } else if (text.startsWith("PRESS D WHEN YOU STARTED DINNER")) {
     first = "Start dinner now";
     second = "D = Started";
@@ -1825,8 +1867,8 @@ void enterState(State next) {
              State::LUNCH_FOOD, State::PRAYER_PROMPT);
       break;
     case State::LUNCH_FOOD:
-      prompt(State::LUNCH_FOOD, "DO YOU HAVE FOOD OR MUST YOU COOK? PRESS C: I HAVE FOOD, D: I MUST COOK",
-             State::LUNCH_COOK, State::LUNCH_START_EAT);
+      prompt(State::LUNCH_FOOD, "DO YOU HAVE FOOD READY? PRESS D: I HAVE FOOD, C: I MUST COOK",
+             State::LUNCH_START_EAT, State::LUNCH_COOK);
       break;
     case State::LUNCH_COOK:
       if (timerMode != TimerMode::COUNT_UP) startStopwatch(State::LUNCH_COOK, "COOKING LUNCH", Config::MEAL_RECOMMENDED_MINUTES);
@@ -1930,8 +1972,8 @@ void enterState(State next) {
       startDinnerFlow();
       break;
     case State::DINNER_FOOD:
-      prompt(State::DINNER_FOOD, "DO YOU HAVE FOOD OR MUST YOU COOK? PRESS C: I HAVE FOOD, D: I MUST COOK",
-             State::DINNER_COOK, State::DINNER_START_EAT);
+      prompt(State::DINNER_FOOD, "DO YOU HAVE FOOD READY? PRESS D: I HAVE FOOD, C: I MUST COOK",
+             State::DINNER_START_EAT, State::DINNER_COOK);
       break;
     case State::DINNER_COOK:
       if (timerMode != TimerMode::COUNT_UP) startStopwatch(State::DINNER_COOK, "COOKING DINNER", Config::MEAL_RECOMMENDED_MINUTES);
@@ -2349,8 +2391,8 @@ void handleButton(Button button) {
       else { saved.lunchDecision = 1; saveProgress(); continuePrayerCheck(); }
       break;
     case State::LUNCH_FOOD:
-      if (isD) transition(State::LUNCH_COOK);
-      else transition(State::LUNCH_START_EAT);
+      if (isD) transition(State::LUNCH_START_EAT);
+      else transition(State::LUNCH_COOK);
       break;
     case State::LUNCH_COOK:
       if (isD) { timerMode = TimerMode::NONE; transition(State::LUNCH_START_EAT); }
@@ -2454,8 +2496,8 @@ void handleButton(Button button) {
       else { saved.dinnerDecision = 1; saveProgress(); startPrayerCheck(State::SLEEP_STEP_1); }
       break;
     case State::DINNER_FOOD:
-      if (isD) transition(State::DINNER_COOK);
-      else transition(State::DINNER_START_EAT);
+      if (isD) transition(State::DINNER_START_EAT);
+      else transition(State::DINNER_COOK);
       break;
     case State::DINNER_COOK:
       if (isD) { timerMode = TimerMode::NONE; transition(State::DINNER_START_EAT); }
@@ -2618,12 +2660,17 @@ void printUartHelp() {
   Serial.println("lcd LINE1|LINE2              Test a two-line LCD message");
   Serial.println("contrast <0-100>             Set LCD contrast duty");
   Serial.println("contrast hz <1000-40000>     Set contrast PWM frequency");
-  Serial.println("freq <hz> / duty <pct>       Legacy LCD PWM controls");
-  Serial.println("pwm <hz> <pct> / on / off    Legacy LCD PWM controls");
-  Serial.println("beep [hz] [ms] or ts [s] [hz] Amplifier test tone");
+  Serial.println("backlight <0-100|on|off>      Set LCD backlight brightness");
+  Serial.println("backlight hz <500-30000>     Set backlight PWM frequency");
+  Serial.println("volume <0-100>               Set speaker/AUX signal amplitude");
+  Serial.println("beep [hz] [ms]               Play one test tone at current volume");
+  Serial.println("dididi [ms]                  Repeat a short alarm pattern for a duration");
+  Serial.println("stop                         Stop a debug audio test");
+  Serial.println("freq <hz> / duty <pct>       Legacy LCD contrast controls");
+  Serial.println("pwm <hz> <pct> / on / off    Legacy LCD contrast controls");
   Serial.println("relay pulse [ms] or tr [ms]  Pulse both relays together (sleep/start only)");
   Serial.println("verbose on|off               Print full text whenever the LCD changes");
-  Serial.println("Terminal: typed echo | Backspace | Up/Down command history");
+  Serial.println("Terminal: echo | Backspace | arrows edit / browse command history");
   Serial.println("================================\n");
 }
 
@@ -2721,6 +2768,14 @@ void applyLcdContrast() {
   pwmWriteDuty(Config::LCD_CONTRAST, LCD_PWM_CHANNEL, duty);
 }
 
+void applyLcdBacklight() {
+  const uint32_t maximum = (1UL << Config::LCD_PWM_BITS) - 1UL;
+  const uint32_t brightness = lcdBacklightEnabled ? lcdBacklightPercent : 0UL;
+  // Active LOW: a smaller duty means more time at the backlight-on level.
+  const uint32_t duty = ((100UL - brightness) * maximum) / 100UL;
+  pwmWriteDuty(Config::LCD_BACKLIGHT, BACKLIGHT_PWM_CHANNEL, duty);
+}
+
 void jumpToNextTimeGate() {
   if (state == State::WAKE_ALARM && wakeAlarmActive) {
     const uint32_t stageMs = Config::WAKE_STAGE_MINUTES * 60UL * 1000UL;
@@ -2809,7 +2864,7 @@ void processUartCommand(String command) {
   } else if (lower == "buttons") {
     Serial.println("D = YES, DONE, CONTINUE or CONFIRM.");
     Serial.println("C = NO or the alternative answer.");
-    Serial.println("Food question exception: C = I HAVE FOOD; D = I MUST COOK.");
+    Serial.println("Food uses the same rule: D = I HAVE FOOD; C = I MUST COOK.");
   } else if (lower == "status" || lower == "test") {
     printDebugStatus();
   } else if (lower == "clock") {
@@ -2896,6 +2951,45 @@ void processUartCommand(String command) {
       setLcdRows(first, second);
       Serial.println("[lcd] Test text displayed (16 columns per row).");
     }
+  } else if (lower == "backlight") {
+    Serial.printf("[lcd] Backlight: %s, %u%% at %lu Hz.\n",
+                  lcdBacklightEnabled ? "ON" : "OFF", lcdBacklightPercent,
+                  static_cast<unsigned long>(lcdBacklightFrequency));
+  } else if (lower.startsWith("backlight hz ")) {
+    long frequency = lower.substring(13).toInt();
+    if (frequency < 500 || frequency > 30000) {
+      Serial.println("Backlight frequency must be 500..30000 Hz.");
+    } else {
+      uint32_t actual = pwmChangeFrequencyCompat(Config::LCD_BACKLIGHT, BACKLIGHT_PWM_CHANNEL,
+          static_cast<uint32_t>(frequency), Config::LCD_PWM_BITS);
+      if (actual == 0) Serial.println("[lcd] Backlight PWM frequency change failed.");
+      else {
+        lcdBacklightFrequency = actual;
+        applyLcdBacklight();
+        Serial.printf("[lcd] Backlight PWM: %lu Hz.\n", static_cast<unsigned long>(actual));
+      }
+    }
+  } else if (lower.startsWith("backlight ")) {
+    String value = lower.substring(10);
+    if (value == "on") {
+      lcdBacklightEnabled = true;
+      applyLcdBacklight();
+      Serial.println("[lcd] Backlight ON.");
+    } else if (value == "off") {
+      lcdBacklightEnabled = false;
+      applyLcdBacklight();
+      Serial.println("[lcd] Backlight OFF.");
+    } else {
+      long percent = value.toInt();
+      if (percent < 0 || percent > 100) {
+        Serial.println("Usage: backlight <0..100|on|off>");
+      } else {
+        lcdBacklightPercent = static_cast<uint8_t>(percent);
+        lcdBacklightEnabled = true;
+        applyLcdBacklight();
+        Serial.printf("[lcd] Backlight: %u%%\n", lcdBacklightPercent);
+      }
+    }
   } else if (lower.startsWith("pwm ")) {
     unsigned long frequency = 0;
     int percent = -1;
@@ -2932,6 +3026,43 @@ void processUartCommand(String command) {
     lcdContrastEnabled = true; applyLcdContrast(); Serial.println("[lcd] Contrast PWM ON.");
   } else if (lower == "off") {
     lcdContrastEnabled = false; applyLcdContrast(); Serial.println("[lcd] Contrast PWM OFF.");
+  } else if (lower == "volume" || lower.startsWith("volume ")) {
+    if (lower == "volume") {
+      Serial.printf("[audio] Volume: %u%%\n", speakerVolumePercent);
+    } else {
+      long percent = lower.substring(7).toInt();
+      if (percent < 0 || percent > 100) {
+        Serial.println("Usage: volume <0..100>");
+      } else {
+        speakerVolumePercent = static_cast<uint8_t>(percent);
+        speakerApplyVolume();
+        Serial.printf("[audio] AUX signal amplitude set to %u%%.\n", speakerVolumePercent);
+      }
+    }
+  } else if (lower == "dididi" || lower.startsWith("dididi ")) {
+    unsigned long duration = 5000;
+    bool valid = lower == "dididi" || sscanf(lower.c_str(), "dididi %lu", &duration) == 1;
+    if (isAlarmState() || debugToneActive || debugDididiActive) {
+      Serial.println("[audio] Refused while an application alarm or audio test is active.");
+    } else if (!valid || duration < 100 || duration > 60000) {
+      Serial.println("Usage: dididi [100..60000 ms]");
+    } else {
+      debugDididiActive = true;
+      debugDididiStopMillis = millis() + static_cast<uint32_t>(duration);
+      debugDididiLastStepMs = millis() - 170UL;
+      debugDididiPatternIndex = 0;
+      Serial.printf("[audio] Repeating DI-DI-DI-DI pattern for %lu ms at volume %u%%.\n",
+                    duration, speakerVolumePercent);
+    }
+  } else if (lower == "stop") {
+    if (isAlarmState()) {
+      Serial.println("[audio] Active application alarm cannot be stopped from the debug console.");
+    } else {
+      debugToneActive = false;
+      debugDididiActive = false;
+      speakerStop();
+      Serial.println("[audio] Debug audio stopped.");
+    }
   } else if (lower == "ts" || lower.startsWith("ts ")) {
     float seconds = 0.01f;
     unsigned long frequency = 1000;
@@ -2941,7 +3072,7 @@ void processUartCommand(String command) {
       if (parsed < 2) frequency = 1000;
     }
     int durationMs = static_cast<int>(seconds * 1000.0f + 0.5f);
-    if (isAlarmState() || debugToneActive) Serial.println("[audio] Refused while an application alarm is active.");
+    if (isAlarmState() || debugToneActive || debugDididiActive) Serial.println("[audio] Refused while an application alarm or audio test is active.");
     else if (durationMs < 10 || durationMs > 10000 || frequency < 100 || frequency > 5000) {
       Serial.println("Usage: ts [0.01..10 seconds] [100..5000 Hz]");
     } else {
@@ -2987,7 +3118,7 @@ void processUartCommand(String command) {
                     static_cast<unsigned long>(lcdContrastFrequency));
     }
   } else if (lower.startsWith("beep")) {
-    if (isAlarmState() || debugToneActive) {
+    if (isAlarmState() || debugToneActive || debugDididiActive) {
       Serial.println("[audio] Refused: an application alarm/audio pattern is active.");
     } else {
       int frequency = 1000;
@@ -3028,9 +3159,13 @@ void processUartCommand(String command) {
 }
 
 void redrawUartInputLine() {
+  const uint8_t length = static_cast<uint8_t>(strlen(uartLineBuffer));
+  if (uartCursorPosition > length) uartCursorPosition = length;
   Serial.print("\r> ");
   Serial.print(uartLineBuffer);
   Serial.print("\x1b[K");
+  const uint8_t moveLeft = length - uartCursorPosition;
+  if (moveLeft) Serial.printf("\x1b[%uD", moveLeft);
 }
 
 void rememberUartCommand(const char *command) {
@@ -3072,10 +3207,12 @@ void recallUartHistory(int direction) {
     uartLineBuffer[sizeof(uartLineBuffer) - 1] = '\0';
   }
   uartLineLength = static_cast<uint8_t>(strlen(uartLineBuffer));
+  uartCursorPosition = uartLineLength;
   redrawUartInputLine();
 }
 
 void submitUartLine() {
+  redrawUartInputLine();
   Serial.println();
   uartLineBuffer[uartLineLength] = '\0';
   rememberUartCommand(uartLineBuffer);
@@ -3083,8 +3220,33 @@ void submitUartLine() {
   uartDraft[0] = '\0';
   processUartCommand(String(uartLineBuffer));
   uartLineLength = 0;
+  uartCursorPosition = 0;
   uartLineBuffer[0] = '\0';
   Serial.print("> ");
+}
+
+void updateDebugDididi() {
+  if (!debugDididiActive) return;
+  const uint32_t now = millis();
+  if (isAlarmState()) {
+    // Let the application alarm take control on this loop iteration.
+    debugDididiActive = false;
+    return;
+  }
+  if (static_cast<int32_t>(now - debugDididiStopMillis) >= 0) {
+    debugDididiActive = false;
+    speakerStop();
+    Serial.println("[audio] DI-DI-DI-DI test finished.");
+    return;
+  }
+  if (now - debugDididiLastStepMs < 170UL) return;
+  debugDididiLastStepMs = now;
+  static const uint16_t pattern[] = {1050, 0, 1050, 0, 1050, 0, 1050, 0, 0, 0};
+  const uint16_t frequency = pattern[debugDididiPatternIndex];
+  if (frequency) speakerTone(frequency);
+  else speakerSilence();
+  debugDididiPatternIndex = (debugDididiPatternIndex + 1) %
+      (sizeof(pattern) / sizeof(pattern[0]));
 }
 
 void serviceUartConsole() {
@@ -3101,6 +3263,13 @@ void serviceUartConsole() {
     if (uartEscapeState == 2 || uartEscapeState == 3) {
       if (c == 'A') recallUartHistory(-1);       // Arrow Up
       else if (c == 'B') recallUartHistory(1);   // Arrow Down
+      else if (c == 'D' && uartCursorPosition > 0) {
+        --uartCursorPosition;
+        Serial.print("\x1b[1D");
+      } else if (c == 'C' && uartCursorPosition < uartLineLength) {
+        ++uartCursorPosition;
+        Serial.print("\x1b[1C");
+      }
       uartEscapeState = 0;
       continue;
     }
@@ -3126,22 +3295,29 @@ void serviceUartConsole() {
 
     if (c == '\b' || c == 127) {
       uartHistoryOffset = -1;
-      if (uartLineLength > 0) {
+      if (uartCursorPosition > 0) {
+        memmove(uartLineBuffer + uartCursorPosition - 1,
+                uartLineBuffer + uartCursorPosition,
+                uartLineLength - uartCursorPosition + 1);
         --uartLineLength;
-        uartLineBuffer[uartLineLength] = '\0';
-        Serial.print("\b \b");
+        --uartCursorPosition;
+        redrawUartInputLine();
       }
     } else if (c == 21) { // Ctrl+U clears the current input line.
       uartLineLength = 0;
+      uartCursorPosition = 0;
       uartLineBuffer[0] = '\0';
       uartHistoryOffset = -1;
       Serial.print("\r> \x1b[K");
     } else if (c >= 32 && c <= 126) {
       if (uartLineLength < sizeof(uartLineBuffer) - 1) {
         uartHistoryOffset = -1;
-        uartLineBuffer[uartLineLength++] = c;
-        uartLineBuffer[uartLineLength] = '\0';
-        Serial.write(static_cast<uint8_t>(c)); // Local echo.
+        memmove(uartLineBuffer + uartCursorPosition + 1,
+                uartLineBuffer + uartCursorPosition,
+                uartLineLength - uartCursorPosition + 1);
+        uartLineBuffer[uartCursorPosition++] = c;
+        ++uartLineLength;
+        redrawUartInputLine();
       } else {
         Serial.write(static_cast<uint8_t>('\a'));
       }
@@ -3153,6 +3329,8 @@ void serviceUartConsole() {
     if (!isAlarmState()) speakerStop();
     Serial.println("[audio] Debug tone stopped.");
   }
+  updateDebugDididi();
+
   if (debugRelayPulseActive && static_cast<int32_t>(millis() - debugRelayPulseStopMillis) >= 0) {
     debugRelayPulseActive = false;
     wakeLight(false);
@@ -3257,48 +3435,153 @@ void restoreSavedClock() {
   }
 }
 
+Button waitForBootRetryChoice(const char *topic, const char *lcdTitle) {
+  setLcdRows(lcdTitle, "D=Retry C=Skip");
+  Serial.printf("\n[boot] %s failed. Press D to retry or C to skip.\n", topic);
+  for (;;) {
+    if (digitalRead(Config::BUTTON_C) == LOW) {
+      delay(Config::BUTTON_DEBOUNCE_MS);
+      if (digitalRead(Config::BUTTON_C) == LOW) {
+        while (digitalRead(Config::BUTTON_C) == LOW) delay(5);
+        Serial.println("[boot] C pressed: skip.");
+        return Button::C;
+      }
+    }
+    if (digitalRead(Config::BUTTON_D) == LOW) {
+      delay(Config::BUTTON_DEBOUNCE_MS);
+      if (digitalRead(Config::BUTTON_D) == LOW) {
+        while (digitalRead(Config::BUTTON_D) == LOW) delay(5);
+        Serial.println("[boot] D pressed: retry.");
+        return Button::D;
+      }
+    }
+    delay(5);
+  }
+}
+
+bool connectWifiWithUserRetry() {
+  WiFi.mode(WIFI_STA);
+  WiFi.setHostname(Config::WIFI_HOSTNAME);
+
+  for (;;) {
+    for (uint8_t attempt = 1; attempt <= Config::WIFI_RETRIES_BEFORE_PROMPT; ++attempt) {
+      WiFi.disconnect(false, false);
+      delay(150);
+      WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+      Serial.printf("[wifi] Attempt %u/%u", attempt, Config::WIFI_RETRIES_BEFORE_PROMPT);
+
+      const uint32_t started = millis();
+      while (WiFi.status() != WL_CONNECTED &&
+             millis() - started < Config::WIFI_CONNECT_TIMEOUT_MS) {
+        delay(250);
+        Serial.print('.');
+      }
+      Serial.println();
+
+      if (WiFi.status() == WL_CONNECTED) {
+        wifiReady = true;
+        Serial.printf("[wifi] Connected. IP: %s\n", WiFi.localIP().toString().c_str());
+        return true;
+      }
+      Serial.println("[wifi] Attempt failed.");
+    }
+
+    wifiReady = false;
+    if (waitForBootRetryChoice("Wi-Fi connection", "WiFi unavailable") != Button::D) {
+      WiFi.disconnect(false, false);
+      return false;
+    }
+  }
+}
+
+bool synchronizeNtpWithFallback() {
+  struct NtpServerGroup {
+    const char *first;
+    const char *second;
+    const char *third;
+    const char *label;
+  };
+  static const NtpServerGroup groups[] = {
+    {Config::NTP_IR_1, Config::NTP_IR_2, Config::NTP_IR_3, "Iran pool"},
+    {Config::NTP_ASIA_1, Config::NTP_ASIA_2, Config::NTP_ASIA_3, "Asia pool"},
+    {Config::NTP_WORLD_1, Config::NTP_WORLD_2, Config::NTP_WORLD_3, "Google / Cloudflare / Microsoft"},
+    {Config::NTP_WORLD_ALT_1, Config::NTP_WORLD_ALT_2, Config::NTP_WORLD_ALT_3, "Apple / Ubuntu / global pool"}
+  };
+
+  for (;;) {
+    for (uint8_t round = 1; round <= Config::NTP_ROUNDS_BEFORE_PROMPT; ++round) {
+      for (size_t i = 0; i < sizeof(groups) / sizeof(groups[0]); ++i) {
+        if (WiFi.status() != WL_CONNECTED) {
+          wifiReady = false;
+          return false;
+        }
+        Serial.printf("[ntp] Round %u/%u, trying %s...\n",
+                      round, Config::NTP_ROUNDS_BEFORE_PROMPT, groups[i].label);
+        sntp_set_sync_status(SNTP_SYNC_STATUS_RESET);
+        configTzTime(Config::POSIX_TIMEZONE, groups[i].first,
+                     groups[i].second, groups[i].third);
+
+        const uint32_t started = millis();
+        while (millis() - started < Config::NTP_GROUP_TIMEOUT_MS) {
+          if (sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED) {
+            tm local{};
+            if (getLocalTimeSafe(local)) {
+              clockReady = true;
+              Serial.printf("[clock] NTP synchronized: %04d-%02d-%02d %02d:%02d:%02d\n",
+                local.tm_year + 1900, local.tm_mon + 1, local.tm_mday,
+                local.tm_hour, local.tm_min, local.tm_sec);
+            }
+            return true;
+          }
+          if (WiFi.status() != WL_CONNECTED) {
+            wifiReady = false;
+            return false;
+          }
+          delay(200);
+        }
+      }
+    }
+
+    if (WiFi.status() != WL_CONNECTED) {
+      wifiReady = false;
+      return false;
+    }
+    if (waitForBootRetryChoice("NTP time synchronization", "Time unavailable") != Button::D) {
+      return false;
+    }
+  }
+}
+
 void initializeClockAndNetwork() {
   setenv("TZ", Config::POSIX_TIMEZONE, 1);
   tzset();
   restoreSavedClock();
 
   if (strlen(WIFI_SSID) == 0) {
-    Serial.println("[wifi] No credentials configured; using saved clock if available.");
+    Serial.println("[wifi] No credentials configured; network setup skipped.");
     return;
   }
 
-  WiFi.mode(WIFI_STA);
-  WiFi.setHostname(Config::WIFI_HOSTNAME);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  Serial.print("[wifi] Connecting");
-  uint32_t started = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - started < 15000) {
-    delay(250);
-    Serial.print('.');
-  }
-  Serial.println();
-  wifiReady = WiFi.status() == WL_CONNECTED;
-  if (!wifiReady) {
-    Serial.println("[wifi] Connection failed; continuing with saved time.");
+  if (!connectWifiWithUserRetry()) {
+    Serial.println("[wifi] Skipped by user; retaining saved time if available.");
     return;
   }
 
-  Serial.printf("[wifi] Connected. IP: %s\n", WiFi.localIP().toString().c_str());
-  configTzTime(Config::POSIX_TIMEZONE, Config::NTP_1, Config::NTP_2, Config::NTP_3);
-  tm local{};
-  if (getLocalTime(&local, 12000)) {
-    clockReady = true;
-    Serial.printf("[clock] NTP synchronized: %04d-%02d-%02d %02d:%02d:%02d\n",
-      local.tm_year + 1900, local.tm_mon + 1, local.tm_mday,
-      local.tm_hour, local.tm_min, local.tm_sec);
-  } else {
-    Serial.println("[clock] NTP failed; retaining saved time if present.");
+  while (wifiReady) {
+    if (synchronizeNtpWithFallback()) return;
+    if (WiFi.status() == WL_CONNECTED) {
+      Serial.println("[clock] NTP skipped by user; retaining saved time if present.");
+      return;
+    }
+    Serial.println("[wifi] Link lost during NTP setup; reconnecting.");
+    wifiReady = connectWifiWithUserRetry();
   }
+  Serial.println("[clock] Network setup skipped; retaining saved time if available.");
 }
 
 void setupHardware() {
   pinMode(Config::LCD_BACKLIGHT, OUTPUT);
-  digitalWrite(Config::LCD_BACKLIGHT, LOW);
+  digitalWrite(Config::LCD_BACKLIGHT, HIGH); // Active LOW; keep off until PWM is configured.
 
   digitalWrite(Config::RELAY_LEFT, HIGH);
   digitalWrite(Config::RELAY_RIGHT, HIGH);
@@ -3319,6 +3602,11 @@ void setupHardware() {
   const uint32_t maxDuty = (1UL << Config::LCD_PWM_BITS) - 1;
   pwmWriteDuty(Config::LCD_CONTRAST, LCD_PWM_CHANNEL,
                (Config::LCD_CONTRAST_PERCENT * maxDuty) / 100);
+  if (!pwmAttachPin(Config::LCD_BACKLIGHT, BACKLIGHT_PWM_CHANNEL,
+                    Config::LCD_BACKLIGHT_PWM_HZ, Config::LCD_PWM_BITS)) {
+    Serial.println("[display] Backlight PWM initialization failed.");
+  }
+  applyLcdBacklight();
   lcd.clear();
   showMessage("DAILY PLAN / STARTING...");
 }
