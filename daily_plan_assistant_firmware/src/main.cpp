@@ -2712,7 +2712,9 @@ void printDebugStatus() {
     static_cast<unsigned long>(ESP.getFreePsram()));
   Serial.printf("Relays: %s | Amplifier: %s\n",
     debugRelayPulseActive ? "DEBUG PULSE" : (wakeAlarmActive ? "WAKE SEQUENCE" : "IDLE/APP CONTROL"),
-    debugToneActive ? "DEBUG TONE" : (isAlarmState() ? "ALARM" : "IDLE"));
+    debugToneActive ? "DEBUG TONE" :
+      (debugDididiActive ? "DEBUG DIDIDI" : (isAlarmState() ? "ALARM" : "IDLE")));
+  Serial.printf("Audio signal amplitude: %u%%\n", speakerVolumePercent);
   if (getLocalTimeSafe(local)) {
     Serial.printf("Weekday: %d (0=Sun) | NTP: %s | Debug clock: %s\n",
       local.tm_wday, wifiReady ? "connected" : "offline", debugClockEnabled ? "ON" : "OFF");
@@ -2774,6 +2776,15 @@ void applyLcdBacklight() {
   // Active LOW: a smaller duty means more time at the backlight-on level.
   const uint32_t duty = ((100UL - brightness) * maximum) / 100UL;
   pwmWriteDuty(Config::LCD_BACKLIGHT, BACKLIGHT_PWM_CHANNEL, duty);
+}
+
+bool parsePercentValue(const String &value, long &percent) {
+  if (value.length() == 0) return false;
+  for (size_t i = 0; i < value.length(); ++i) {
+    if (!isdigit(static_cast<unsigned char>(value[i]))) return false;
+  }
+  percent = value.toInt();
+  return percent >= 0 && percent <= 100;
 }
 
 void jumpToNextTimeGate() {
@@ -2980,8 +2991,8 @@ void processUartCommand(String command) {
       applyLcdBacklight();
       Serial.println("[lcd] Backlight OFF.");
     } else {
-      long percent = value.toInt();
-      if (percent < 0 || percent > 100) {
+      long percent = 0;
+      if (!parsePercentValue(value, percent)) {
         Serial.println("Usage: backlight <0..100|on|off>");
       } else {
         lcdBacklightPercent = static_cast<uint8_t>(percent);
@@ -3030,8 +3041,8 @@ void processUartCommand(String command) {
     if (lower == "volume") {
       Serial.printf("[audio] Volume: %u%%\n", speakerVolumePercent);
     } else {
-      long percent = lower.substring(7).toInt();
-      if (percent < 0 || percent > 100) {
+      long percent = 0;
+      if (!parsePercentValue(lower.substring(7), percent)) {
         Serial.println("Usage: volume <0..100>");
       } else {
         speakerVolumePercent = static_cast<uint8_t>(percent);
@@ -3212,6 +3223,7 @@ void recallUartHistory(int direction) {
 }
 
 void submitUartLine() {
+  uartCursorPosition = uartLineLength;
   redrawUartInputLine();
   Serial.println();
   uartLineBuffer[uartLineLength] = '\0';
