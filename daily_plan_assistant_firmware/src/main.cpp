@@ -2663,7 +2663,7 @@ void printUartHelp() {
   Serial.println("backlight <0-100|on|off>      Set LCD backlight brightness");
   Serial.println("backlight hz <500-30000>     Set backlight PWM frequency");
   Serial.println("volume <0-100>               Set speaker/AUX signal amplitude");
-  Serial.println("beep [hz] [ms]               Play one test tone at current volume");
+  Serial.println("beep [hz] [ms] [volume]      Play one test tone; optional volume 0-100");
   Serial.println("dididi [ms]                  Repeat a short alarm pattern for a duration");
   Serial.println("stop                         Stop a debug audio test");
   Serial.println("freq <hz> / duty <pct>       Legacy LCD contrast controls");
@@ -3134,15 +3134,18 @@ void processUartCommand(String command) {
     } else {
       int frequency = 1000;
       int duration = 250;
-      int parsed = sscanf(lower.c_str(), "beep %d %d", &frequency, &duration);
-      (void)parsed;
-      if (frequency < 100 || frequency > 5000 || duration < 50 || duration > 10000) {
-        Serial.println("Usage: beep [100..5000 Hz] [50..10000 ms]");
+      int volume = -1;
+      int parsed = sscanf(lower.c_str(), "beep %d %d %d", &frequency, &duration, &volume);
+      const bool validVolume = parsed < 3 || (volume >= 0 && volume <= 100);
+      if (frequency < 100 || frequency > 5000 || duration < 50 || duration > 10000 || !validVolume) {
+        Serial.println("Usage: beep [100..5000 Hz] [50..10000 ms] [0..100 volume]");
       } else {
+        if (parsed >= 3) speakerVolumePercent = static_cast<uint8_t>(volume);
         speakerTone(static_cast<uint16_t>(frequency));
         debugToneActive = true;
         debugToneStopMillis = millis() + static_cast<uint32_t>(duration);
-        Serial.printf("[audio] %d Hz for %d ms.\n", frequency, duration);
+        Serial.printf("[audio] %d Hz for %d ms at %u%% volume.\n",
+                      frequency, duration, speakerVolumePercent);
       }
     }
   } else if (lower.startsWith("relay pulse")) {
