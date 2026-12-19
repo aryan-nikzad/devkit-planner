@@ -3608,7 +3608,7 @@ void setupHardware() {
   pinMode(Config::BUTTON_D, INPUT_PULLUP);
 
   pinMode(Config::SPEAKER, OUTPUT);
-  digitalWrite(Config::SPEAKER, HIGH); // Startup test: hold amplifier AUX high instead of low.
+  digitalWrite(Config::SPEAKER, HIGH); // Keep HIGH until startup network setup is complete.
 
   lcd.begin(16, 2);
   if (!pwmAttachPin(Config::LCD_CONTRAST, LCD_PWM_CHANNEL, Config::LCD_PWM_HZ, Config::LCD_PWM_BITS)) {
@@ -3636,7 +3636,10 @@ void setupFilesystem() {
 }
 
 void setup() {
-  // Startup test: drive the amplifier AUX input HIGH as early as possible.
+  const uint32_t startupMillis = millis();
+  setCpuFrequencyMhz(80); // Keep the ESP32-S3 CPU at 80 MHz.
+
+  // Hold the amplifier AUX input HIGH during startup; it is pulled LOW later.
   pinMode(Config::SPEAKER, OUTPUT);
   digitalWrite(Config::SPEAKER, HIGH);
 
@@ -3687,6 +3690,15 @@ void setup() {
                 Config::RELAY_LEFT, Config::RELAY_RIGHT);
   Serial.printf("Audio tone output: GPIO %u\n", Config::SPEAKER);
   Serial.printf("Prayer dates loaded: %u\n", static_cast<unsigned>(prayerTimes.size()));
+  // Keep the startup HIGH level for at least five seconds, then shut Wi-Fi down
+  // before returning the speaker output to its idle LOW (GND) state.
+  const uint32_t startupElapsed = millis() - startupMillis;
+  if (startupElapsed < 5000UL) delay(5000UL - startupElapsed);
+  WiFi.disconnect(true, true);
+  WiFi.mode(WIFI_OFF);
+  wifiReady = false;
+  digitalWrite(Config::SPEAKER, LOW);
+
   Serial.println("[uart] Debug console ready at 115200 baud. Type HELP.");
   printUartHelp();
   Serial.print("> ");
