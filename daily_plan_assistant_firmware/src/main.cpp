@@ -3636,6 +3636,11 @@ void setupFilesystem() {
 }
 
 void setup() {
+  // Silence the amplifier AUX input before any other startup work.
+  // GPIO 1 is otherwise high-impedance until setupHardware() runs.
+  pinMode(Config::SPEAKER, OUTPUT);
+  digitalWrite(Config::SPEAKER, LOW);
+
   Serial.begin(115200);
   delay(150);
   setupHardware();
