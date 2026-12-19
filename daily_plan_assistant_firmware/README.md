@@ -8,7 +8,7 @@ Firmware for the V4 Daily Plan Assistant on an ESP32-S3-WROOM-1-N16R8 board.
 |---|---:|---|
 | LCD RS / EN | 17 / 18 | HD44780, 16×2 |
 | LCD D4–D7 | 16 / 15 / 7 / 6 | 4-bit interface |
-| LCD backlight | 5 | Active LOW based on the hardware test sketch |
+| LCD backlight | 5 | Active LOW, 5 kHz PWM, default 100% |
 | LCD contrast | 4 | 36 kHz PWM, 10-bit, default 40% |
 | Button C | 9 | `INPUT_PULLUP`, pressed = LOW |
 | Button D | 10 | `INPUT_PULLUP`, pressed = LOW |
@@ -38,7 +38,7 @@ The root-level layout is intentional: it avoids the nested-path error observed w
 2. Enter the Wi-Fi SSID and password in `include/secrets.h`.
 3. Keep `secrets.h` private. It is ignored by `.gitignore` and is not included in the release ZIP.
 
-Timezone is Iran Standard Time (UTC+03:30). NTP uses `pool.ntp.org`, `time.google.com` and `time.cloudflare.com`.
+Timezone is Iran Standard Time (UTC+03:30). NTP fallback groups include the Iran pool (0-2.ir.pool.ntp.org), Asia pool (0-2.asia.pool.ntp.org), Google, Cloudflare, Microsoft, Apple, Ubuntu and the global pool. The Iran country pool can be sparse, so the Asia group is an intentional fallback. At boot, Wi-Fi is retried three times per batch; after a failed batch, press D to retry or C to continue offline. NTP tries all server groups for three rounds before the same D/C choice appears. If no Wi-Fi credentials are configured, network setup is skipped.
 
 ## Build and upload on Ubuntu
 
@@ -109,22 +109,29 @@ For Flow B or C, set the simulated clock to `16:25:00` or `19:00:00`, run `test 
 | `lcd HELLO|WORLD` | Display two custom LCD test rows |
 | `contrast 40` | Set contrast duty to 40% |
 | `contrast hz 36000` | Set contrast PWM frequency |
-| `freq 36000` / `duty 40` / `pwm 36000 40` | Legacy PWM aliases from the previous test sketch |
+| `backlight 35` | Set LCD backlight brightness to 35% |
+| `backlight on` / `backlight off` | Enable or disable the active-LOW backlight |
+| `backlight hz 5000` | Set backlight PWM frequency |
+| `volume 20` | Set speaker/AUX signal amplitude (0–100%) |
+| `beep 1000 250 20` | Generate a 1 kHz tone for 250 ms at 20% signal amplitude (third argument optional) |
+| `dididi 5000` | Repeat the short DI-DI-DI-DI pattern for 5 seconds |
+| `stop` | Stop a running debug audio test |
+| `freq 36000` / `duty 40` / `pwm 36000 40` | Legacy PWM aliases for LCD contrast |
 | `on` / `off` | Enable or disable LCD contrast PWM |
-| `beep 1000 250` | Generate a 1 kHz tone for 250 ms through the amplifier input |
-| `ts 0.5 1000` | Legacy speaker-test syntax: 0.5 seconds at 1 kHz |
+| `ts 0.5 1000` | Legacy speaker-test syntax at the current volume |
 | `relay pulse 300` | Pulse both redundant relays together for 300 ms |
 | `tr 300` | Legacy relay-test alias; both relays pulse together, never separately |
 
 Safety gates:
 
-- `beep` and `ts` are refused while an application alarm/audio pattern is active.
+- `beep`, `dididi` and `ts` are refused while an application alarm/audio pattern or another debug audio test is active.
+- `volume` changes the PWM signal amplitude sent to the amplifier's AUX input; it is not a hardware power limiter. Keep the amplifier gain low and verify the actual speaker level before extended use.
 - `relay pulse` and `tr` are allowed only on the sleep or start screen, with the application outputs idle. Both relay GPIOs are activated together and released together.
 - Debug clock, speed, UART button presses and the temporary screen test are not persisted. Reboot returns to the real clock/NTP behavior and saved daily state.
 
 ## Audio notes
 
-GPIO 1 provides the same PWM tone output as the old hardware test sketch and feeds the amplifier AUX/line input. The regular alarm is a repeating `DI-DI-DI-DI` tone. The final wake-up stage currently uses a generated melody; it does not play a recorded audio file because no file player or audio decoder was supplied.
+GPIO 1 provides a PWM tone output to the amplifier AUX/line input. The default firmware amplitude is 20%; use `volume 0..100` to change it. `beep <hz> <ms>` tests a single tone and `dididi <ms>` repeats four short beeps followed by a short pause. The volume control attenuates the signal entering the amplifier; it cannot guarantee that the downstream speaker stays below its wattage rating because amplifier gain, supply voltage and speaker impedance still determine output power. Start at a low setting. The final wake-up stage currently uses a generated melody; it does not play a recorded audio file because no file player or audio decoder was supplied.
 
 ## First-use checklist
 
@@ -139,7 +146,7 @@ The old test sketch performed relay and speaker tests automatically on boot. Thi
 
 ## Validation
 
-The source passes native C++11 syntax checks against local Arduino API stubs for both Arduino-ESP32 LEDC 2.x and 3.x compatibility branches. The LCD formatter was also checked to ensure the tested prompt rows do not exceed 16 characters. These checks are not a substitute for a real PlatformIO target build or testing the physical board.
+The pre-existing firmware had passed native C++11 syntax checks against local Arduino API stubs. The current feature branch has not yet been compiled with the PlatformIO ESP32-S3 toolchain or tested on the physical board. Run `pio run` before flashing, then verify audio attenuation, backlight polarity, Wi-Fi retry prompts, NTP synchronization and both physical buttons.
 
 ## LCD text layout
 
@@ -157,12 +164,13 @@ The serial console now behaves like a small interactive terminal at 115200 baud:
 - Backspace deletes the last character.
 - **Arrow Up** recalls the previous command; repeated presses move further back through the last 10 commands.
 - **Arrow Down** moves forward through history and restores the draft that was being typed.
+- **Arrow Left / Right** moves the cursor within the current line. Typing inserts at the cursor instead of always appending.
 - Enter executes the command and displays a new `> ` prompt.
 - `Ctrl+U` clears the current input line.
 
 Command history is held in RAM and is cleared on reset. The line editor recognizes ANSI/VT100 arrow-key sequences (CSI and SS3 forms). Use a terminal monitor that forwards those sequences, such as PlatformIO Device Monitor.
 
-The `buttons` command prints the global button rules. In general, D means yes/done/continue and C means no/alternate answer. The food question is the exception: C means food is already available; D means cooking is required.
+The `buttons` command prints the global button rules. D means yes/done/continue and C means no/alternate answer. The food question follows that same rule: D means food is already available; C means cooking is required.
 
 ## LCD wording (V3 update)
 
@@ -173,7 +181,7 @@ The LCD still uses exactly 16 columns × 2 rows, but routine prompts now use pla
 | `Tidy your room?` | `C=Yes D=No` |
 | `Have your plan?` | `D=Review C=Make` |
 | `Are you at home?` | `D=Home C=Outside` |
-| `Food ready?` | `C=Have D=Cook` |
+| `Food ready?` | `D=Have C=Cook` |
 | `Can you pray?` | `D=Pray C=Ghusl` |
 | `Pray Dhuhr, Asr` | `D when finished` |
 | `Start eating now` | `D = Started` |
