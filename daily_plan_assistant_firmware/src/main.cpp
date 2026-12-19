@@ -3608,7 +3608,7 @@ void setupHardware() {
   pinMode(Config::BUTTON_D, INPUT_PULLUP);
 
   pinMode(Config::SPEAKER, OUTPUT);
-  digitalWrite(Config::SPEAKER, LOW);
+  digitalWrite(Config::SPEAKER, HIGH); // Startup test: hold amplifier AUX high instead of low.
 
   lcd.begin(16, 2);
   if (!pwmAttachPin(Config::LCD_CONTRAST, LCD_PWM_CHANNEL, Config::LCD_PWM_HZ, Config::LCD_PWM_BITS)) {
@@ -3636,10 +3636,9 @@ void setupFilesystem() {
 }
 
 void setup() {
-  // Silence the amplifier AUX input before any other startup work.
-  // GPIO 1 is otherwise high-impedance until setupHardware() runs.
+  // Startup test: drive the amplifier AUX input HIGH as early as possible.
   pinMode(Config::SPEAKER, OUTPUT);
-  digitalWrite(Config::SPEAKER, LOW);
+  digitalWrite(Config::SPEAKER, HIGH);
 
   Serial.begin(115200);
   delay(150);
