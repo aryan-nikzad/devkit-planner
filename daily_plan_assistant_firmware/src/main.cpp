@@ -3452,23 +3452,71 @@ void restoreSavedClock() {
 
 Button waitForBootRetryChoice(const char *topic, const char *lcdTitle) {
   setLcdRows(lcdTitle, "D=Retry C=Skip");
-  Serial.printf("\n[boot] %s failed. Press D to retry or C to skip.\n", topic);
+  Serial.printf("\n[boot] %s failed. D=retry, C=skip. You can also send d or c over UART.\n", topic);
+  Serial.flush();
+
+  // Track both active-LOW inputs independently. Do not wait on one button
+  // before checking the other; a stuck/held input must not hide the other key.
+  bool cLastReadingHigh = true;
+  bool dLastReadingHigh = true;
+  bool cStableHigh = true;
+  bool dStableHigh = true;
+  uint32_t cLastChangeMs = millis();
+  uint32_t dLastChangeMs = millis();
+  uint32_t lastStatusMs = 0;
+
   for (;;) {
-    if (digitalRead(Config::BUTTON_C) == LOW) {
-      delay(Config::BUTTON_DEBOUNCE_MS);
-      if (digitalRead(Config::BUTTON_C) == LOW) {
-        while (digitalRead(Config::BUTTON_C) == LOW) delay(5);
-        Serial.println("[boot] C pressed: skip.");
+    const uint32_t now = millis();
+    const bool cReadingHigh = digitalRead(Config::BUTTON_C) != LOW;
+    const bool dReadingHigh = digitalRead(Config::BUTTON_D) != LOW;
+
+    if (cReadingHigh != cLastReadingHigh) {
+      cLastReadingHigh = cReadingHigh;
+      cLastChangeMs = now;
+    }
+    if (dReadingHigh != dLastReadingHigh) {
+      dLastReadingHigh = dReadingHigh;
+      dLastChangeMs = now;
+    }
+
+    if (!cReadingHigh && cStableHigh &&
+        now - cLastChangeMs >= Config::BUTTON_DEBOUNCE_MS) {
+      Serial.println("[boot] C press detected on GPIO 9: SKIP network setup.");
+      Serial.flush();
+      while (digitalRead(Config::BUTTON_C) == LOW) delay(5);
+      return Button::C;
+    }
+    if (!dReadingHigh && dStableHigh &&
+        now - dLastChangeMs >= Config::BUTTON_DEBOUNCE_MS) {
+      Serial.println("[boot] D press detected on GPIO 10: RETRY network setup.");
+      Serial.flush();
+      while (digitalRead(Config::BUTTON_D) == LOW) delay(5);
+      return Button::D;
+    }
+
+    if (cReadingHigh) cStableHigh = true;
+    if (dReadingHigh) dStableHigh = true;
+
+    // UART fallback: send a single 'd' or 'c' (Enter is optional).
+    while (Serial.available() > 0) {
+      const char key = static_cast<char>(tolower(static_cast<unsigned char>(Serial.read())));
+      if (key == 'd') {
+        Serial.println("[boot] UART D received: RETRY network setup.");
+        Serial.flush();
+        return Button::D;
+      }
+      if (key == 'c') {
+        Serial.println("[boot] UART C received: SKIP network setup.");
+        Serial.flush();
         return Button::C;
       }
     }
-    if (digitalRead(Config::BUTTON_D) == LOW) {
-      delay(Config::BUTTON_DEBOUNCE_MS);
-      if (digitalRead(Config::BUTTON_D) == LOW) {
-        while (digitalRead(Config::BUTTON_D) == LOW) delay(5);
-        Serial.println("[boot] D pressed: retry.");
-        return Button::D;
-      }
+
+    if (now - lastStatusMs >= 1000UL) {
+      lastStatusMs = now;
+      Serial.printf("[boot] Waiting for D/C | GPIO9(C)=%s GPIO10(D)=%s\n",
+                    cReadingHigh ? "HIGH" : "LOW",
+                    dReadingHigh ? "HIGH" : "LOW");
     }
     delay(5);
   }
@@ -3506,6 +3554,8 @@ bool connectWifiWithUserRetry() {
       WiFi.disconnect(false, false);
       return false;
     }
+    Serial.println("[wifi] D selected: restarting the 3-attempt Wi-Fi retry batch.");
+    Serial.flush();
   }
 }
 
@@ -3564,6 +3614,8 @@ bool synchronizeNtpWithFallback() {
     if (waitForBootRetryChoice("NTP time synchronization", "Time unavailable") != Button::D) {
       return false;
     }
+    Serial.println("[ntp] D selected: restarting all NTP server groups from the first group.");
+    Serial.flush();
   }
 }
 
