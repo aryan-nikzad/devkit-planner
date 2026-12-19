@@ -309,6 +309,7 @@ TimerMode timerMode = TimerMode::NONE;
 
 bool clockReady = false;
 bool wifiReady = false;
+bool wifiAutoShutdown = true; // Persisted: power Wi-Fi off after boot-time clock sync.
 bool bootedBeforeFajr = false;
 bool wakeAlarmActive = false;
 bool startWindowCountdown = false;
@@ -2640,12 +2641,74 @@ bool isAlarmState() {
          state == State::CALL_ALARM || state == State::GYM_ALARM;
 }
 
+// -----------------------------------------------------------------------------
+// Wi-Fi controls
+// -----------------------------------------------------------------------------
+void printWifiStatus() {
+  const bool radioEnabled = WiFi.getMode() != WIFI_OFF;
+  wifiReady = WiFi.status() == WL_CONNECTED;
+
+  Serial.printf("[wifi] Radio: %s | Link: %s | Auto shutdown after startup: %s\\n",
+                radioEnabled ? "ON" : "OFF",
+                wifiReady ? "CONNECTED" : (radioEnabled ? "NOT CONNECTED" : "OFF"),
+                wifiAutoShutdown ? "ON" : "OFF");
+  if (wifiReady) {
+    Serial.printf("[wifi] IP address: %s\\n", WiFi.localIP().toString().c_str());
+  } else if (strlen(WIFI_SSID) == 0) {
+    Serial.println("[wifi] No SSID/password configured in secrets.h.");
+  }
+}
+
+void wifiPowerOn() {
+  if (strlen(WIFI_SSID) == 0) {
+    Serial.println("[wifi] Cannot connect: configure credentials in secrets.h first.");
+    return;
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    wifiReady = true;
+    Serial.println("[wifi] Already connected.");
+    printWifiStatus();
+    return;
+  }
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setHostname(Config::WIFI_HOSTNAME);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  wifiReady = false;
+  Serial.println("[wifi] Connection started. Use 'wifi status' to check progress.");
+}
+
+void wifiPowerOff() {
+  WiFi.disconnect(true, false);
+  WiFi.mode(WIFI_OFF);
+  wifiReady = false;
+  Serial.println("[wifi] Radio powered OFF.");
+}
+
+void setWifiAutoShutdown(bool enabled) {
+  wifiAutoShutdown = enabled;
+  const size_t written = preferences.putBool("wifi_auto_off", enabled);
+  if (written != sizeof(bool)) {
+    Serial.println("[wifi] ERROR: Could not save the setting to NVS.");
+  } else {
+    Serial.printf("[wifi] Auto shutdown after startup: %s (saved).\\n",
+                  enabled ? "ON" : "OFF");
+  }
+
+  // Apply the selected policy immediately as well as on the next boot.
+  if (enabled) wifiPowerOff();
+  else wifiPowerOn();
+}
+
 void printUartHelp() {
   Serial.println("\n=== DAILY PLAN DEBUG CONSOLE ===");
   Serial.println("help                         Show this command list");
   Serial.println("status                       State, location, progress and memory");
   Serial.println("buttons                      Explain C and D button meanings");
   Serial.println("clock                        Show local clock and simulation mode");
+  Serial.println("wifi | wifi status           Show Wi-Fi radio, link and shutdown policy");
+  Serial.println("wifi on | wifi off           Connect or power down Wi-Fi now");
+  Serial.println("wifi shutdown on|off         Save automatic post-startup Wi-Fi shutdown");
   Serial.println("clock set YYYY-MM-DD HH:MM:SS  Set simulated local time");
   Serial.println("clock advance <minutes>      Advance simulated clock");
   Serial.println("test start                   Clear RAM test-day state and show START screen");
@@ -2872,6 +2935,16 @@ void processUartCommand(String command) {
 
   if (lower == "help" || lower == "?") {
     printUartHelp();
+  } else if (lower == "wifi" || lower == "wifi status") {
+    printWifiStatus();
+  } else if (lower == "wifi on") {
+    wifiPowerOn();
+  } else if (lower == "wifi off") {
+    wifiPowerOff();
+  } else if (lower == "wifi shutdown on") {
+    setWifiAutoShutdown(true);
+  } else if (lower == "wifi shutdown off") {
+    setWifiAutoShutdown(false);
   } else if (lower == "buttons") {
     Serial.println("D = YES, DONE, CONTINUE or CONFIRM.");
     Serial.println("C = NO or the alternative answer.");
@@ -3633,14 +3706,18 @@ void setupFilesystem() {
 }
 
 void setup() {
-  const uint32_t startupMillis = millis();
   setCpuFrequencyMhz(80); // Keep the ESP32-S3 CPU at 80 MHz.
+
+  // Drive the amplifier AUX input LOW as early as firmware can take control.
+  pinMode(Config::SPEAKER, OUTPUT);
+  digitalWrite(Config::SPEAKER, LOW);
 
   Serial.begin(115200);
   delay(150);
   setupHardware();
 
   preferences.begin("daily-plan", false);
+  wifiAutoShutdown = preferences.getBool("wifi_auto_off", true);
   bool loaded = loadProgress();
   if (loaded) restoreSavedClock();
   setupFilesystem();
@@ -3683,15 +3760,9 @@ void setup() {
                 Config::RELAY_LEFT, Config::RELAY_RIGHT);
   Serial.printf("Audio tone output: GPIO %u\n", Config::SPEAKER);
   Serial.printf("Prayer dates loaded: %u\n", static_cast<unsigned>(prayerTimes.size()));
-  // Leave the speaker GPIO completely untouched during startup. After at least
-  // five seconds, shut Wi-Fi down, then configure the speaker output LOW (GND).
-  const uint32_t startupElapsed = millis() - startupMillis;
-  if (startupElapsed < 5000UL) delay(5000UL - startupElapsed);
-  WiFi.disconnect(true, false);
-  WiFi.mode(WIFI_OFF);
-  wifiReady = false;
-  pinMode(Config::SPEAKER, OUTPUT);
-  digitalWrite(Config::SPEAKER, LOW);
+  // Apply the saved Wi-Fi policy after clock/network initialization.
+  if (wifiAutoShutdown) wifiPowerOff();
+  else Serial.println("[wifi] Kept enabled by saved startup policy.");
 
   Serial.println("[uart] Debug console ready at 115200 baud. Type HELP.");
   printUartHelp();
