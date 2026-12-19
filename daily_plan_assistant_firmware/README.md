@@ -38,7 +38,7 @@ The root-level layout is intentional: it avoids the nested-path error observed w
 2. Enter the Wi-Fi SSID and password in `include/secrets.h`.
 3. Keep `secrets.h` private. It is ignored by `.gitignore` and is not included in the release ZIP.
 
-Timezone is Iran Standard Time (UTC+03:30). NTP fallback groups include the Iran pool (0-2.ir.pool.ntp.org), Asia pool (0-2.asia.pool.ntp.org), Google, Cloudflare, Microsoft, Apple, Ubuntu and the global pool. The Iran country pool can be sparse, so the Asia group is an intentional fallback. At boot, Wi-Fi is retried three times per batch; after a failed batch, press D to retry or C to continue offline. NTP tries all server groups for three rounds before the same D/C choice appears. If no Wi-Fi credentials are configured, network setup is skipped.
+Timezone is Iran Standard Time (UTC+03:30). NTP fallback groups include the Iran pool (0-2.ir.pool.ntp.org), Asia pool (0-2.asia.pool.ntp.org), Google, Cloudflare, Microsoft, Apple, Ubuntu and the global pool. The Iran country pool can be sparse, so the Asia group is an intentional fallback. At boot, Wi-Fi is retried three times per batch; after a failed batch, press D to retry or C to continue offline. NTP tries all server groups for three rounds before the same D/C choice appears. The boot prompt also accepts a single `d` or `c` over UART; while waiting, the console reports GPIO 9/10 levels once per second (`LOW` means pressed), acknowledges the selected button immediately, and logs when a retry batch restarts. If no Wi-Fi credentials are configured, network setup is skipped.
 
 ## Build and upload on Ubuntu
 
