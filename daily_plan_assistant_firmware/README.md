@@ -18,6 +18,10 @@ Firmware for the V4 Daily Plan Assistant on an ESP32-S3-WROOM-1-N16R8 board.
 
 Both wake relays are a redundant pair and are always switched together by the application. Do not wire one relay to a different function.
 
+### Amplifier startup-noise prevention
+
+GPIO 1 is the PWM audio output and may be high-impedance during the ESP32-S3 reset/ROM boot period, before firmware starts. Connect a **10 kΩ pull-down resistor from GPIO 1 (amplifier AUX signal) to GND**, preferably near the amplifier AUX input. This holds the input quiet until firmware takes control. Firmware also drives GPIO 1 LOW as the first action in `setup()`, before the startup delay and peripheral initialization. Keep amplifier and ESP32 grounds common.
+
 ## LCD presentation
 
 The display is a physical 16-column × 2-row HD44780. Character size is fixed by the LCD hardware; the firmware cannot enlarge the font while retaining two rows. Instead, routine screens use plain-language wording and clear button hints. Long explanatory wording is retained in the source and can be inspected with the UART `screen` command or mirrored with `verbose on`.
