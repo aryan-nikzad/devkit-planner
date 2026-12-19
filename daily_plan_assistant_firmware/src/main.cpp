@@ -2648,12 +2648,12 @@ void printWifiStatus() {
   const bool radioEnabled = WiFi.getMode() != WIFI_OFF;
   wifiReady = WiFi.status() == WL_CONNECTED;
 
-  Serial.printf("[wifi] Radio: %s | Link: %s | Auto shutdown after startup: %s\\n",
+  Serial.printf("[wifi] Radio: %s | Link: %s | Auto shutdown after startup: %s\n",
                 radioEnabled ? "ON" : "OFF",
                 wifiReady ? "CONNECTED" : (radioEnabled ? "NOT CONNECTED" : "OFF"),
                 wifiAutoShutdown ? "ON" : "OFF");
   if (wifiReady) {
-    Serial.printf("[wifi] IP address: %s\\n", WiFi.localIP().toString().c_str());
+    Serial.printf("[wifi] IP address: %s\n", WiFi.localIP().toString().c_str());
   } else if (strlen(WIFI_SSID) == 0) {
     Serial.println("[wifi] No SSID/password configured in secrets.h.");
   }
@@ -2691,7 +2691,7 @@ void setWifiAutoShutdown(bool enabled) {
   if (written != sizeof(bool)) {
     Serial.println("[wifi] ERROR: Could not save the setting to NVS.");
   } else {
-    Serial.printf("[wifi] Auto shutdown after startup: %s (saved).\\n",
+    Serial.printf("[wifi] Auto shutdown after startup: %s (saved).\n",
                   enabled ? "ON" : "OFF");
   }
 
@@ -2752,6 +2752,7 @@ void printClockStatus() {
 void printDebugStatus() {
   tm local{};
   Serial.println("\n--- DEVICE STATUS ---");
+  printWifiStatus();
   Serial.printf("State: %s (%u)\n", stateName(state).c_str(), static_cast<unsigned>(state));
   Serial.printf("Location: %s | Activity: %s\n",
     locationState == Location::HOME ? "HOME" : "OUTSIDE", selectedActivity().c_str());
