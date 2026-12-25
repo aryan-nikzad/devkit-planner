@@ -374,9 +374,11 @@ bool uartIgnoreNextLineFeed = false;
 bool debugToneActive = false;
 uint32_t debugToneStopMillis = 0;
 bool debugDididiActive = false;
-uint32_t debugDididiStopMillis = 0;
-uint32_t debugDididiLastStepMs = 0;
-uint8_t debugDididiPatternIndex = 0;
+uint16_t debugDididiRemaining = 0;
+uint16_t debugDididiToneDurationMs = 120;
+uint16_t debugDididiPauseMs = 120;
+uint32_t debugDididiNextStepMs = 0;
+bool debugDididiToneOn = false;
 bool debugRelayPulseActive = false;
 uint32_t debugRelayPulseStopMillis = 0;
 uint8_t lcdContrastPercent = Config::LCD_CONTRAST_PERCENT;
@@ -2730,12 +2732,12 @@ void printUartHelp() {
   Serial.println("backlight hz <500-30000>     Set backlight PWM frequency");
   Serial.println("volume <0-100>               Set speaker/AUX signal amplitude");
   Serial.println("beep [hz] [ms] [volume]      Play one test tone; optional volume 0-100");
-  Serial.println("dididi [ms]                  Repeat a short alarm pattern for a duration");
+  Serial.println("dididi [count tone_ms pause_ms] Custom repeated beeps (default: 4 120 120)");
   Serial.println("stop                         Stop a debug audio test");
   Serial.println("freq <hz> / duty <pct>       Legacy LCD contrast controls");
-  Serial.println("pwm <hz> <pct> / on / off    Legacy LCD contrast controls");
+  Serial.println("pwm <hz> <pct> / on / off    LCD contrast PWM; active LOW (default 36 kHz)");
   Serial.println("relay pulse [ms] or tr [ms]  Pulse both relays together (sleep/start only)");
-  Serial.println("verbose on|off               Print full text whenever the LCD changes");
+  Serial.println("verbose on|off               Print LCD text and physical C/D button presses");
   Serial.println("Terminal: echo | Backspace | arrows edit / browse command history");
   Serial.println("================================\n");
 }
@@ -2832,8 +2834,9 @@ bool parseDebugDateTime(const String &command, time_t &epoch) {
 
 void applyLcdContrast() {
   const uint32_t maximum = (1UL << Config::LCD_PWM_BITS) - 1UL;
-  const uint32_t duty = lcdContrastEnabled
-      ? (static_cast<uint32_t>(lcdContrastPercent) * maximum) / 100UL : 0UL;
+  // LCD contrast control is active LOW: ON time is the LOW portion.
+  const uint32_t activeLowDuty = (static_cast<uint32_t>(lcdContrastPercent) * maximum) / 100UL;
+  const uint32_t duty = lcdContrastEnabled ? (maximum - activeLowDuty) : maximum;
   pwmWriteDuty(Config::LCD_CONTRAST, LCD_PWM_CHANNEL, duty);
 }
 
@@ -3162,9 +3165,9 @@ void processUartCommand(String command) {
     if (percent < 0 || percent > 100) Serial.println("Duty must be 0..100 percent.");
     else { lcdContrastPercent = static_cast<uint8_t>(percent); lcdContrastEnabled = true; applyLcdContrast(); Serial.printf("[lcd] %u%%\n", lcdContrastPercent); }
   } else if (lower == "on") {
-    lcdContrastEnabled = true; applyLcdContrast(); Serial.println("[lcd] Contrast PWM ON.");
+    lcdContrastEnabled = true; applyLcdContrast(); Serial.println("[lcd] Contrast PWM ON (active LOW).");
   } else if (lower == "off") {
-    lcdContrastEnabled = false; applyLcdContrast(); Serial.println("[lcd] Contrast PWM OFF.");
+    lcdContrastEnabled = false; applyLcdContrast(); Serial.println("[lcd] Contrast OFF (GPIO HIGH).");
   } else if (lower == "volume" || lower.startsWith("volume ")) {
     if (lower == "volume") {
       Serial.printf("[audio] Volume: %u%%\n", speakerVolumePercent);
@@ -3179,19 +3182,30 @@ void processUartCommand(String command) {
       }
     }
   } else if (lower == "dididi" || lower.startsWith("dididi ")) {
-    unsigned long duration = 5000;
-    bool valid = lower == "dididi" || sscanf(lower.c_str(), "dididi %lu", &duration) == 1;
+    unsigned int repeatCount = 4;
+    unsigned int toneDuration = 120;
+    unsigned int pauseDuration = 120;
+    bool valid = true;
+    if (lower != "dididi") {
+      char extra = 0;
+      valid = sscanf(lower.c_str(), "dididi %u %u %u %c",
+                     &repeatCount, &toneDuration, &pauseDuration, &extra) == 3;
+    }
     if (isAlarmState() || debugToneActive || debugDididiActive) {
       Serial.println("[audio] Refused while an application alarm or audio test is active.");
-    } else if (!valid || duration < 100 || duration > 60000) {
-      Serial.println("Usage: dididi [100..60000 ms]");
+    } else if (!valid || repeatCount < 1 || repeatCount > 255 ||
+               toneDuration < 10 || toneDuration > 5000 ||
+               pauseDuration > 5000) {
+      Serial.println("Usage: dididi <count 1..255> <tone_ms 10..5000> <pause_ms 0..5000>");
     } else {
       debugDididiActive = true;
-      debugDididiStopMillis = millis() + static_cast<uint32_t>(duration);
-      debugDididiLastStepMs = millis() - 170UL;
-      debugDididiPatternIndex = 0;
-      Serial.printf("[audio] Repeating DI-DI-DI-DI pattern for %lu ms at volume %u%%.\n",
-                    duration, speakerVolumePercent);
+      debugDididiRemaining = static_cast<uint16_t>(repeatCount);
+      debugDididiToneDurationMs = static_cast<uint16_t>(toneDuration);
+      debugDididiPauseMs = static_cast<uint16_t>(pauseDuration);
+      debugDididiToneOn = false;
+      debugDididiNextStepMs = millis();
+      Serial.printf("[audio] DI-DI-DI started: %u beeps, %u ms each, %u ms pause, volume %u%%.\n",
+                    repeatCount, toneDuration, pauseDuration, speakerVolumePercent);
     }
   } else if (lower == "stop") {
     if (isAlarmState()) {
@@ -3199,6 +3213,8 @@ void processUartCommand(String command) {
     } else {
       debugToneActive = false;
       debugDididiActive = false;
+      debugDididiRemaining = 0;
+      debugDididiToneOn = false;
       speakerStop();
       Serial.println("[audio] Debug audio stopped.");
     }
@@ -3383,22 +3399,35 @@ void updateDebugDididi() {
   if (isAlarmState()) {
     // Let the application alarm take control on this loop iteration.
     debugDididiActive = false;
+    debugDididiToneOn = false;
+    debugDididiRemaining = 0;
     return;
   }
-  if (static_cast<int32_t>(now - debugDididiStopMillis) >= 0) {
+  if (static_cast<int32_t>(now - debugDididiNextStepMs) < 0) return;
+
+  if (!debugDididiToneOn) {
+    if (debugDididiRemaining == 0) {
+      debugDididiActive = false;
+      speakerStop();
+      Serial.println("[audio] DI-DI-DI test finished.");
+      return;
+    }
+    speakerTone(1050);
+    debugDididiToneOn = true;
+    debugDididiNextStepMs = now + debugDididiToneDurationMs;
+    return;
+  }
+
+  speakerSilence();
+  debugDididiToneOn = false;
+  --debugDididiRemaining;
+  if (debugDididiRemaining == 0) {
     debugDididiActive = false;
     speakerStop();
-    Serial.println("[audio] DI-DI-DI-DI test finished.");
-    return;
+    Serial.println("[audio] DI-DI-DI test finished.");
+  } else {
+    debugDididiNextStepMs = now + debugDididiPauseMs;
   }
-  if (now - debugDididiLastStepMs < 170UL) return;
-  debugDididiLastStepMs = now;
-  static const uint16_t pattern[] = {1050, 0, 1050, 0, 1050, 0, 1050, 0, 0, 0};
-  const uint16_t frequency = pattern[debugDididiPatternIndex];
-  if (frequency) speakerTone(frequency);
-  else speakerSilence();
-  debugDididiPatternIndex = (debugDididiPatternIndex + 1) %
-      (sizeof(pattern) / sizeof(pattern[0]));
 }
 
 void serviceUartConsole() {
@@ -3748,9 +3777,7 @@ void setupHardware() {
   if (!pwmAttachPin(Config::LCD_CONTRAST, LCD_PWM_CHANNEL, Config::LCD_PWM_HZ, Config::LCD_PWM_BITS)) {
     Serial.println("[display] Contrast PWM initialization failed.");
   }
-  const uint32_t maxDuty = (1UL << Config::LCD_PWM_BITS) - 1;
-  pwmWriteDuty(Config::LCD_CONTRAST, LCD_PWM_CHANNEL,
-               (Config::LCD_CONTRAST_PERCENT * maxDuty) / 100);
+  applyLcdContrast(); // Active-LOW contrast output: LOW = ON.
   if (!setLcdBacklightMode(LcdBacklightMode::ON)) {
     Serial.println("[display] Backlight direct-ON initialization failed.");
   }
@@ -3834,7 +3861,14 @@ void setup() {
 void loop() {
   serviceUartConsole();
   Button button = readButton();
-  if (button != Button::NONE) handleButton(button);
+  if (button != Button::NONE) {
+    if (uartScreenTrace) {
+      const char *label = button == Button::C ? "C" : "D";
+      const uint8_t pin = button == Button::C ? Config::BUTTON_C : Config::BUTTON_D;
+      Serial.printf("[BUTTON] Physical %s pressed (GPIO %u).\n", label, pin);
+    }
+    handleButton(button);
+  }
 
   if (state == State::WAKE_ALARM) updateWakeAlarm();
   else if (state == State::RELAX_ALARM || state == State::POMO_ALARM ||
