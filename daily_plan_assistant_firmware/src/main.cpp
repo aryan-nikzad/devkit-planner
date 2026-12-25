@@ -3908,6 +3908,7 @@ void setupHardware() {
 
   pinMode(Config::BUTTON_C, INPUT_PULLUP);
   pinMode(Config::BUTTON_D, INPUT_PULLUP);
+  pinMode(Config::BUTTON_3, INPUT_PULLUP);
 
   lcd.begin(16, 2);
   if (!pwmAttachPin(Config::LCD_CONTRAST, LCD_PWM_CHANNEL, Config::LCD_PWM_HZ, Config::LCD_PWM_BITS)) {
@@ -3930,29 +3931,235 @@ void setupFilesystem() {
   prayerTimes.load();
 }
 
-void runStartupSystemTest() {
-  setLcdRows("RUN SYSTEM TEST?", "D=YES C=SKIP");
-  Serial.println("[test] Startup system test? Press D for yes or C to skip.");
+enum class DiagnosticKey : uint8_t { NONE, C, D, THIRD };
 
-  Button choice = Button::NONE;
-  while (choice == Button::NONE) {
-    choice = readButton();
-    delay(5);
+struct DiagnosticResults {
+  uint8_t passed = 0;
+  uint8_t failed = 0;
+  uint8_t skipped = 0;
+};
+
+DiagnosticKey currentlyPressedDiagnosticKey() {
+  if (digitalRead(Config::BUTTON_C) == LOW) return DiagnosticKey::C;
+  if (digitalRead(Config::BUTTON_D) == LOW) return DiagnosticKey::D;
+  if (digitalRead(Config::BUTTON_3) == LOW) return DiagnosticKey::THIRD;
+  return DiagnosticKey::NONE;
+}
+
+uint8_t diagnosticPin(DiagnosticKey key) {
+  switch (key) {
+    case DiagnosticKey::C: return Config::BUTTON_C;
+    case DiagnosticKey::D: return Config::BUTTON_D;
+    case DiagnosticKey::THIRD: return Config::BUTTON_3;
+    default: return 0;
+  }
+}
+
+// Wait for a debounced physical press, then require release before returning.
+// A timeout of zero means wait indefinitely.
+DiagnosticKey waitForDiagnosticKey(uint32_t timeoutMs) {
+  const uint32_t started = millis();
+  DiagnosticKey candidate = DiagnosticKey::NONE;
+  uint32_t candidateSince = 0;
+
+  while (timeoutMs == 0 || static_cast<uint32_t>(millis() - started) < timeoutMs) {
+    const DiagnosticKey reading = currentlyPressedDiagnosticKey();
+
+    if (reading == DiagnosticKey::NONE) {
+      candidate = DiagnosticKey::NONE;
+    } else if (reading != candidate) {
+      candidate = reading;
+      candidateSince = millis();
+    } else if (static_cast<uint32_t>(millis() - candidateSince) >= Config::BUTTON_DEBOUNCE_MS) {
+      const uint8_t pin = diagnosticPin(candidate);
+      while (digitalRead(pin) == LOW) delay(2);
+      delay(Config::BUTTON_DEBOUNCE_MS);
+      return candidate;
+    }
+
+    delay(2);
+  }
+  return DiagnosticKey::NONE;
+}
+
+void waitForDiagnosticButtonsReleased() {
+  bool warningShown = false;
+  while (currentlyPressedDiagnosticKey() != DiagnosticKey::NONE) {
+    if (!warningShown) {
+      setLcdRows("RELEASE BUTTONS", "THEN CONTINUE");
+      Serial.println("[test] A button is held. Release all three buttons to continue.");
+      warningShown = true;
+    }
+    delay(10);
+  }
+  if (warningShown) delay(120);
+  else delay(Config::BUTTON_DEBOUNCE_MS * 2);
+}
+
+void recordDiagnostic(DiagnosticResults &results, bool passed, const char *label) {
+  if (passed) {
+    ++results.passed;
+    Serial.printf("[test] PASS: %s\n", label);
+  } else {
+    ++results.failed;
+    Serial.printf("[test] FAIL: %s\n", label);
+  }
+}
+
+void recordSkippedDiagnostic(DiagnosticResults &results, const char *label) {
+  ++results.skipped;
+  Serial.printf("[test] SKIP: %s\n", label);
+}
+
+void runPhysicalButtonDiagnostic(DiagnosticResults &results,
+                                 DiagnosticKey expected,
+                                 const char *label,
+                                 uint8_t pin) {
+  const uint32_t timeoutMs = 15000;
+  const uint32_t started = millis();
+  const String prompt = String("PRESS BUTTON ") + label;
+  Serial.printf("[test] Press physical button %s on GPIO %u within 15 seconds.\n",
+                label, pin);
+
+  while (static_cast<uint32_t>(millis() - started) < timeoutMs) {
+    const uint32_t elapsed = static_cast<uint32_t>(millis() - started);
+    const uint32_t remaining = timeoutMs - elapsed;
+    setLcdRows(prompt, String("GPIO ") + String(pin) + " / 15 SEC");
+    const DiagnosticKey pressed = waitForDiagnosticKey(remaining);
+
+    if (pressed == DiagnosticKey::NONE) break;
+    if (pressed == expected) {
+      const String resultLabel = String("Button ") + label;
+      recordDiagnostic(results, true, resultLabel.c_str());
+      setLcdRows(String("BUTTON ") + label + " OK", "INPUT DETECTED");
+      delay(650);
+      return;
+    }
+
+    Serial.printf("[test] Wrong input: expected %s GPIO %u, received %s GPIO %u.\n",
+                  label, pin,
+                  pressed == DiagnosticKey::C ? "C" :
+                  pressed == DiagnosticKey::D ? "D" : "3",
+                  diagnosticPin(pressed));
+    setLcdRows("WRONG BUTTON", "TRY AGAIN");
+    delay(500);
   }
 
-  if (choice != Button::D) {
-    Serial.println("[test] Startup system test skipped.");
-    showMessage(currentMessage);
+  const String resultLabel = String("Button ") + label;
+  recordDiagnostic(results, false, resultLabel.c_str());
+  setLcdRows("BUTTON NOT SEEN", "CHECK GPIO/GND");
+  delay(900);
+}
+
+void recordManualDiagnostic(DiagnosticResults &results, const char *label) {
+  setLcdRows(label, "D=OK C=NO 3=SKP");
+  Serial.printf("[test] %s: press D=pass, C=fail, GPIO14=skip (30 s).\n", label);
+
+  const DiagnosticKey choice = waitForDiagnosticKey(30000);
+  if (choice == DiagnosticKey::D) {
+    recordDiagnostic(results, true, label);
+  } else if (choice == DiagnosticKey::C) {
+    recordDiagnostic(results, false, label);
+  } else if (choice == DiagnosticKey::THIRD) {
+    recordSkippedDiagnostic(results, label);
+  } else {
+    recordDiagnostic(results, false, label);
+    Serial.printf("[test] No confirmation received for %s.\n", label);
+  }
+}
+
+void runStartupSystemTest() {
+  const String messageBeforeTest = currentMessage;
+  DiagnosticResults results;
+
+  waitForDiagnosticButtonsReleased();
+  setLcdRows("SYSTEM TEST?", "D=RUN C=SKIP");
+  Serial.println("\n[test] Startup hardware diagnostic is ready. Press D to run or C to skip.");
+  Serial.println("[test] This prompt appears before Wi-Fi/NTP setup.");
+
+  DiagnosticKey choice = DiagnosticKey::NONE;
+  while (choice != DiagnosticKey::D && choice != DiagnosticKey::C) {
+    choice = waitForDiagnosticKey(0);
+    if (choice == DiagnosticKey::THIRD) {
+      setLcdRows("USE C OR D", "D=RUN C=SKIP");
+    }
+  }
+
+  if (choice == DiagnosticKey::C) {
+    Serial.println("[test] Startup hardware diagnostic skipped.");
+    showMessage(messageBeforeTest);
     return;
   }
 
-  Serial.println("[test] Running startup audio and relay checks.");
+  Serial.println("[test] Starting comprehensive hardware diagnostic.");
 
-  // Use the same DIDIDI defaults and volume policy as the UART command.
-  setLcdRows("AUDIO OUTPUT", "DIDIDI TEST");
+  // 1. Verify all three physical button inputs by their actual GPIO.
+  runPhysicalButtonDiagnostic(results, DiagnosticKey::C, "C", Config::BUTTON_C);
+  runPhysicalButtonDiagnostic(results, DiagnosticKey::D, "D", Config::BUTTON_D);
+  runPhysicalButtonDiagnostic(results, DiagnosticKey::THIRD, "3", Config::BUTTON_3);
+
+  // 2. LCD character and row-position test. Each row is exactly 16 characters.
+  setLcdRows("0123456789ABCDEF", "abcdefghijklmnop");
+  Serial.println("[test] LCD text page 1/3: digits and lowercase.");
+  delay(1200);
+  setLcdRows("ABCDEFGHIJKLMNOP", "QRSTUVWXYZabcdef");
+  Serial.println("[test] LCD text page 2/3: uppercase and mixed-case.");
+  delay(1200);
+  setLcdRows("!#$%&'()*+,-./?@", "[]^_{}<>:;=+~`|:");
+  Serial.println("[test] LCD text page 3/3: punctuation and final-column alignment.");
+  delay(1200);
+  recordManualDiagnostic(results, "LCD TEXT OK?");
+
+  // 3. Sweep the active-LOW contrast PWM through several levels.
+  static const uint8_t contrastLevels[] = {15, 30, 45, 60, 75, 90, 100};
+  lcdContrastEnabled = true;
+  for (uint8_t level : contrastLevels) {
+    lcdContrastPercent = level;
+    applyLcdContrast();
+    setLcdRows("CONTRAST TEST", String("LEVEL ") + String(level) + "%");
+    Serial.printf("[test] LCD contrast output set to %u%%.\n", level);
+    delay(850);
+  }
+  lcdContrastPercent = Config::LCD_CONTRAST_PERCENT;
+  lcdContrastEnabled = true;
+  applyLcdContrast();
+  recordManualDiagnostic(results, "CONTRAST OK?");
+
+  // 4. Verify direct backlight ON/OFF and PWM brightness levels.
+  bool backlightPwmOk = true;
+  setLcdBacklightMode(LcdBacklightMode::ON);
+  setLcdRows("BACKLIGHT TEST", "DIRECT ON");
+  delay(700);
+
+  backlightPwmOk = setLcdBacklightMode(LcdBacklightMode::PWM);
+  if (backlightPwmOk) {
+    static const uint8_t brightnessLevels[] = {15, 40, 70, 100};
+    for (uint8_t level : brightnessLevels) {
+      lcdBacklightPercent = level;
+      applyLcdBacklight();
+      setLcdRows("BACKLIGHT PWM", String("LEVEL ") + String(level) + "%");
+      Serial.printf("[test] LCD backlight PWM set to %u%%.\n", level);
+      delay(800);
+    }
+  } else {
+    Serial.println("[test] FAIL: LCD backlight PWM could not attach.");
+  }
+
+  setLcdBacklightMode(LcdBacklightMode::OFF);
+  setLcdRows("BACKLIGHT TEST", "DIRECT OFF");
+  delay(700);
+  setLcdBacklightMode(LcdBacklightMode::ON);
+  lcdBacklightPercent = Config::LCD_BACKLIGHT_PERCENT;
+  recordManualDiagnostic(results, "BACKLIGHT OK?");
+  if (!backlightPwmOk) recordDiagnostic(results, false, "Backlight PWM attach");
+
+  // 5. Play the configured DIDIDI pattern through the existing audio safeguard.
+  setLcdRows("AUDIO TEST", "LISTEN FOR TONE");
+  Serial.printf("[test] Audio: %u tones, %u Hz, %u ms, requested volume %u%%.\n",
+                Config::DIDIDI_REPEAT_COUNT, Config::DIDIDI_FREQUENCY_HZ,
+                Config::DIDIDI_TONE_MS, Config::DIDIDI_VOLUME_PERCENT);
   speakerVolumeOverridePercent = Config::DIDIDI_VOLUME_PERCENT;
   uint16_t shortPausesSinceLong = 0;
-
   for (uint16_t i = 0; i < Config::DIDIDI_REPEAT_COUNT; ++i) {
     speakerTone(Config::DIDIDI_FREQUENCY_HZ);
     delay(Config::DIDIDI_TONE_MS);
@@ -3970,32 +4177,71 @@ void runStartupSystemTest() {
     }
   }
   speakerStop();
+  recordManualDiagnostic(results, "AUDIO HEARD?");
 
-  // Test the left and right active-LOW relay outputs separately.
-  setLcdRows("LEFT OUTPUT", "3 FLASHES");
-  setWakeRelay(Config::RELAY_RIGHT, false);
-  for (uint8_t i = 0; i < 3; ++i) {
-    setWakeRelay(Config::RELAY_LEFT, true);
-    delay(250);
+  // 6. Relay test is separately confirmed because it energizes connected loads.
+  setLcdRows("RELAY TEST?", "D=RUN C=SKIP");
+  Serial.println("[test] Relay test will energize left/right relay outputs separately and together.");
+  choice = DiagnosticKey::NONE;
+  while (choice != DiagnosticKey::D &&
+         choice != DiagnosticKey::C &&
+         choice != DiagnosticKey::THIRD) {
+    choice = waitForDiagnosticKey(0);
+  }
+
+  if (choice == DiagnosticKey::D) {
     setWakeRelay(Config::RELAY_LEFT, false);
-    delay(250);
-  }
-
-  delay(500);
-
-  setLcdRows("RIGHT OUTPUT", "3 FLASHES");
-  for (uint8_t i = 0; i < 3; ++i) {
-    setWakeRelay(Config::RELAY_RIGHT, true);
-    delay(250);
     setWakeRelay(Config::RELAY_RIGHT, false);
-    delay(250);
+
+    setLcdRows("LEFT RELAY", "3 FLASHES");
+    for (uint8_t i = 0; i < 3; ++i) {
+      setWakeRelay(Config::RELAY_LEFT, true);
+      delay(250);
+      setWakeRelay(Config::RELAY_LEFT, false);
+      delay(250);
+    }
+
+    delay(500);
+
+    setLcdRows("RIGHT RELAY", "3 FLASHES");
+    for (uint8_t i = 0; i < 3; ++i) {
+      setWakeRelay(Config::RELAY_RIGHT, true);
+      delay(250);
+      setWakeRelay(Config::RELAY_RIGHT, false);
+      delay(250);
+    }
+
+    setLcdRows("BOTH RELAYS", "2 FLASHES");
+    for (uint8_t i = 0; i < 2; ++i) {
+      wakeLight(true);
+      delay(250);
+      wakeLight(false);
+      delay(250);
+    }
+    wakeLight(false);
+    recordManualDiagnostic(results, "RELAYS OK?");
+  } else {
+    wakeLight(false);
+    recordSkippedDiagnostic(results, "Relay outputs");
   }
 
+  // Restore normal output settings before returning to the daily application.
+  speakerStop();
   wakeLight(false);
-  setLcdRows("SYSTEM TEST", "COMPLETE");
-  Serial.println("[test] Startup system test completed.");
-  delay(500);
-  showMessage(currentMessage);
+  lcdContrastEnabled = true;
+  lcdContrastPercent = Config::LCD_CONTRAST_PERCENT;
+  applyLcdContrast();
+  lcdBacklightPercent = Config::LCD_BACKLIGHT_PERCENT;
+  setLcdBacklightMode(LcdBacklightMode::ON);
+
+  char summary[17];
+  snprintf(summary, sizeof(summary), "P%u F%u S%u",
+           results.passed, results.failed, results.skipped);
+  setLcdRows("SYSTEM TEST DONE", summary);
+  Serial.printf("[test] COMPLETE: %u passed, %u failed, %u skipped.\n",
+                results.passed, results.failed, results.skipped);
+  delay(1800);
+  showMessage(messageBeforeTest);
 }
 
 void setup() {
@@ -4015,6 +4261,10 @@ void setup() {
   Serial.printf("[audio] Startup safeguard: %s (maximum %u%%).\n",
                 audioSafeguardEnabled ? "ON" : "OFF",
                 audioSafeguardEnabled ? Config::AUDIO_SAFEGUARD_MAX_PERCENT : 100);
+
+  // Ask immediately after hardware initialization, before potentially slow Wi-Fi/NTP retries.
+  runStartupSystemTest();
+
   bool loaded = loadProgress();
   if (loaded) restoreSavedClock();
   setupFilesystem();
@@ -4060,8 +4310,6 @@ void setup() {
   // Apply the saved Wi-Fi policy after clock/network initialization.
   if (wifiAutoShutdown) wifiPowerOff();
   else Serial.println("[wifi] Kept enabled by saved startup policy.");
-
-  runStartupSystemTest();
 
   Serial.println("[uart] Debug console ready at 115200 baud. Type HELP.");
   printUartHelp();
