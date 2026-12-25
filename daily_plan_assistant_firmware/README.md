@@ -8,17 +8,16 @@ Firmware for the V4 Daily Plan Assistant on an ESP32-S3-WROOM-1-N16R8 board.
 |---|---:|---|
 | LCD RS / EN | 17 / 18 | HD44780, 16×2 |
 | LCD D4–D7 | 16 / 15 / 7 / 6 | 4-bit interface |
-| LCD backlight | 5 | Default direct ON (GPIO HIGH, PWM detached); OFF = GPIO LOW; optional PWM mode at 5 kHz / 10-bit |
-| LCD contrast | 4 | 36 kHz PWM, 10-bit, default 40% |
+| LCD backlight | 5 | Active LOW: GPIO LOW = ON, GPIO HIGH = OFF; default direct ON; optional PWM at 5 kHz / 10-bit |
+| LCD contrast | 4 | Active-LOW 36 kHz PWM, 10-bit, default 60% |
 | Button C | 12 | `INPUT_PULLUP`, pressed = LOW |
 | Button D | 13 | `INPUT_PULLUP`, pressed = LOW |
+| Button 3 | 14 | `INPUT_PULLUP`, pressed = LOW; hardware diagnostics only |
 | Audio / amplifier AUX | 1 | PWM tone output; amplifier input only |
 | Wake relay left | 2 | Active LOW |
 | Wake relay right | 42 | Active LOW; driven at the same time as left |
 
-Both wake relays are a redundant pair and are always switched together by the application. Do not wire one relay to a different function.
-
-GPIO 14 is currently unused: the firmware presently implements two buttons (C and D), not a third button input.
+During normal operation, both wake relays are driven together. The startup diagnostic can test each output separately. Button 3 on GPIO 14 is checked by the diagnostic but is not yet assigned a daily-plan action. Keep relay loads safe before approving a relay test.
 
 ### Amplifier startup-noise prevention
 
@@ -52,9 +51,9 @@ From the project directory:
 
 ```bash
 pio run
-pio run -t upload --upload-port /dev/ttyACM0
-pio run -t uploadfs --upload-port /dev/ttyACM0
-pio device monitor -p /dev/ttyACM0 -b 115200
+pio run -t upload
+pio run -t uploadfs
+pio device monitor -b 115200
 ```
 
 The custom 16 MB partition table labels the LittleFS partition `spiffs`. This label is required by the Arduino-ESP32 LittleFS default mount lookup; the filesystem itself remains LittleFS. The PlatformIO configuration declares 16 MB flash and 8 MB OPI PSRAM for the N16R8 module.
@@ -68,7 +67,7 @@ Open the serial monitor at **115200 baud**. Enter one command per line. The cons
 | Command | Purpose |
 |---|---|
 | `help` | Show all commands |
-| `buttons` | Explain the meaning of C and D, including the food-question exception |
+| `buttons` | Explain C/D daily-plan meanings and identify GPIO 14 as diagnostic-only |
 | `status` | Current state, location, progress flags, counters, memory and debug mode |
 | `clock` | Show local date/time, clock source and speed |
 | `prayers` | Show today's Fajr, Dhuhr and Maghrib times, plus arrived/done state |
@@ -110,31 +109,49 @@ For Flow B or C, set the simulated clock to `16:25:00` or `19:00:00`, run `test 
 
 ### Hardware diagnostics
 
+At every boot, immediately after hardware/preferences initialization and before Wi-Fi/NTP setup, the LCD asks whether to run the hardware diagnostic. Press D to run or C to skip. The question waits for all buttons to be released, then requires a fresh press so a button held during reset cannot silently select an option.
+
+The comprehensive diagnostic checks:
+
+1. Physical button C on GPIO 12, button D on GPIO 13, and diagnostic-only button 3 on GPIO 14. Each input must be pressed separately; each check has a 15-second timeout.
+2. LCD text across both rows, including digits, lowercase, uppercase, punctuation, and the final character position.
+3. LCD contrast PWM at 15%, 30%, 45%, 60%, 75%, 90%, and 100%, then restores the configured 60%.
+4. Backlight direct ON/OFF and PWM levels of 15%, 40%, 70%, and 100%, then restores direct ON.
+5. The configured DIDIDI audio pattern at the configured frequency and guarded volume.
+6. Left relay (three 250 ms flashes), a 500 ms gap, right relay (three 250 ms flashes), then both relays together (two flashes). The relay phase has its own confirmation prompt because it energizes connected loads.
+
+For visual and audible checks, press D to mark the result good, C to mark it failed, or GPIO 14 to skip that manual confirmation. A lack of confirmation is recorded as a failure. The final LCD/UART summary reports passed, failed, and skipped checks. The diagnostic restores normal contrast, backlight, speaker, and relay states before handing control to the daily planner.
+
+The hardware has no feedback sensors for LCD visibility, contrast quality, backlight output, speaker audibility, or relay contact movement. Those checks require visual/audible inspection and user confirmation; the firmware verifies GPIO input and output sequencing, not the physical result.
+
+Other available commands:
+
 | Command | Purpose |
 |---|---|
 | `lcd HELLO|WORLD` | Display two custom LCD test rows |
 | `contrast 40` | Set contrast duty to 40% |
 | `contrast hz 36000` | Set contrast PWM frequency |
-| `backlight pwm` | Manually select the existing PWM brightness control (5 kHz, 10-bit); startup defaults to direct ON |
-| `backlight on` / `backlight off` | Detach PWM and drive GPIO 5 directly (HIGH = ON, LOW = OFF) |
-| `backlight 35` | Set brightness to 35% and automatically select PWM mode |
-| `backlight hz 5000` | Set the PWM frequency; applies immediately in PWM mode |
+| `backlight pwm` | Select PWM brightness control (5 kHz, 10-bit); startup default is direct ON |
+| `backlight on` / `backlight off` | Detach PWM and drive GPIO 5 directly (LOW = ON, HIGH = OFF) |
+| `backlight 35` | Set brightness to 35% and select PWM mode |
+| `backlight hz 5000` | Set PWM frequency; applies immediately in PWM mode |
 | `volume 20` | Set speaker/AUX signal amplitude (0–100%) |
-| `beep 1000 250 20` | Generate a 1 kHz tone for 250 ms at 20% signal amplitude (third argument optional) |
-| `dididi 5000` | Repeat the short DI-DI-DI-DI pattern for 5 seconds |
+| `beep 1000 250 20` | Generate a 1 kHz tone for 250 ms at 20% signal amplitude |
+| `dididi` | Play the configured DIDIDI pattern |
 | `stop` | Stop a running debug audio test |
 | `freq 36000` / `duty 40` / `pwm 36000 40` | Legacy PWM aliases for LCD contrast |
 | `on` / `off` | Enable or disable LCD contrast PWM |
 | `ts 0.5 1000` | Legacy speaker-test syntax at the current volume |
-| `relay pulse 300` | Pulse both redundant relays together for 300 ms |
-| `tr 300` | Legacy relay-test alias; both relays pulse together, never separately |
+| `relay pulse 300` | Pulse both relays together for 300 ms |
+| `tr 300` | Legacy relay-test alias; both relay outputs pulse together |
 
-Safety gates:
+Safety notes:
 
 - `beep`, `dididi` and `ts` are refused while an application alarm/audio pattern or another debug audio test is active.
-- `volume` changes the PWM signal amplitude sent to the amplifier's AUX input; it is not a hardware power limiter. Keep the amplifier gain low and verify the actual speaker level before extended use.
-- `relay pulse` and `tr` are allowed only on the sleep or start screen, with the application outputs idle. Both relay GPIOs are activated together and released together.
-- Debug clock, speed, UART button presses and the temporary screen test are not persisted. Reboot returns to the real clock/NTP behavior and saved daily state.
+- `volume` changes the PWM signal amplitude sent to the amplifier AUX input; it is not a hardware power limiter. Keep amplifier gain low and verify the actual speaker level.
+- `relay pulse` and `tr` are allowed only on the sleep or start screen, with application outputs idle. The boot diagnostic separately asks before testing relays and then activates each output individually.
+- Debug clock, speed, UART button presses and the temporary screen test are not persisted.
+
 
 ## Audio notes
 
@@ -149,7 +166,7 @@ GPIO 1 provides a PWM tone output to the amplifier AUX/line input. The default f
 5. Keep real relay loads disconnected during initial diagnostics. Use `relay pulse 300` to confirm both relays activate together.
 6. Use virtual clock tests before trusting the daily schedule unattended.
 
-The old test sketch performed relay and speaker tests automatically on boot. This firmware does not automatically energize relays or play audio on startup.
+The firmware asks at boot whether to run the hardware diagnostic. Audio plays only after the user selects Run. Relay outputs have an additional separate confirmation before they are energized.
 
 ## Validation
 
