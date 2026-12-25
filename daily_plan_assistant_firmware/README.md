@@ -8,7 +8,7 @@ Firmware for the V4 Daily Plan Assistant on an ESP32-S3-WROOM-1-N16R8 board.
 |---|---:|---|
 | LCD RS / EN | 17 / 18 | HD44780, 16×2 |
 | LCD D4–D7 | 16 / 15 / 7 / 6 | 4-bit interface |
-| LCD backlight | 5 | Active LOW; default PWM at 5 kHz / 10-bit / 100%; ON and OFF modes use direct GPIO |
+| LCD backlight | 5 | Default direct ON (GPIO HIGH, PWM detached); OFF = GPIO LOW; optional PWM mode at 5 kHz / 10-bit |
 | LCD contrast | 4 | 36 kHz PWM, 10-bit, default 40% |
 | Button C | 9 | `INPUT_PULLUP`, pressed = LOW |
 | Button D | 10 | `INPUT_PULLUP`, pressed = LOW |
@@ -113,8 +113,8 @@ For Flow B or C, set the simulated clock to `16:25:00` or `19:00:00`, run `test 
 | `lcd HELLO|WORLD` | Display two custom LCD test rows |
 | `contrast 40` | Set contrast duty to 40% |
 | `contrast hz 36000` | Set contrast PWM frequency |
-| `backlight pwm` | Select PWM brightness control (default 5 kHz, 10-bit) |
-| `backlight on` / `backlight off` | Detach PWM and drive GPIO 5 directly (active LOW: LOW = ON, HIGH = OFF) |
+| `backlight pwm` | Manually select the existing PWM brightness control (5 kHz, 10-bit); startup defaults to direct ON |
+| `backlight on` / `backlight off` | Detach PWM and drive GPIO 5 directly (HIGH = ON, LOW = OFF) |
 | `backlight 35` | Set brightness to 35% and automatically select PWM mode |
 | `backlight hz 5000` | Set the PWM frequency; applies immediately in PWM mode |
 | `volume 20` | Set speaker/AUX signal amplitude (0–100%) |
