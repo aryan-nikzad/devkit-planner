@@ -160,7 +160,7 @@ GPIO 1 provides a PWM tone output to the amplifier AUX/line input. The default f
 ## First-use checklist
 
 1. Verify the LCD text fits and the contrast is readable.
-2. Use `button C` and `button D` to check simulated input before relying on physical buttons.
+2. Run the boot hardware diagnostic and press physical C (GPIO 12), D (GPIO 13), and button 3 (GPIO 14) when prompted.
 3. Use `status` and `prayers` to inspect clock and CSV data.
 4. Use `beep 1000 250` to verify the amplifier path.
 5. Keep real relay loads disconnected during initial diagnostics. Use `relay pulse 300` to confirm both relays activate together.
@@ -170,7 +170,7 @@ The firmware asks at boot whether to run the hardware diagnostic. Audio plays on
 
 ## Validation
 
-The pre-existing firmware had passed native C++11 syntax checks against local Arduino API stubs. The current feature branch has not yet been compiled with the PlatformIO ESP32-S3 toolchain or tested on the physical board. Run `pio run` before flashing, then verify audio attenuation, backlight polarity, Wi-Fi retry prompts, NTP synchronization and both physical buttons.
+The earlier firmware had passed native C++11 syntax checks against local Arduino API stubs. The expanded startup diagnostic has passed source-level checks but has not yet been compiled with the PlatformIO ESP32-S3 toolchain or tested on the physical board. Run `pio run` before flashing, then verify the three button inputs, LCD text/contrast, backlight polarity, audio attenuation, relay behavior, Wi-Fi retry prompts and NTP synchronization.
 
 ## LCD text layout
 
