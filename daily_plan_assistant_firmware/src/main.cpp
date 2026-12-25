@@ -418,7 +418,7 @@ uint16_t debugDididiShortPauseMs = Config::DIDIDI_SHORT_PAUSE_MS;
 uint16_t debugDididiFrequency = Config::DIDIDI_FREQUENCY_HZ;
 uint16_t debugDididiLongEvery = Config::DIDIDI_LONG_EVERY;
 uint16_t debugDididiLongPauseMs = Config::DIDIDI_LONG_PAUSE_MS;
-uint16_t debugDididiCompleted = 0;
+uint16_t debugDididiShortPausesSinceLong = 0;
 uint32_t debugDididiNextStepMs = 0;
 bool debugDididiToneOn = false;
 bool debugRelayPulseActive = false;
@@ -3296,7 +3296,7 @@ void processUartCommand(String command) {
       debugDididiFrequency = static_cast<uint16_t>(values[4]);
       debugDididiLongEvery = static_cast<uint16_t>(values[5]);
       debugDididiLongPauseMs = static_cast<uint16_t>(values[6]);
-      debugDididiCompleted = 0;
+      debugDididiShortPausesSinceLong = 0;
       debugDididiToneOn = false;
       debugDididiNextStepMs = millis();
       Serial.printf("[audio] DI-DI-DI: %lu beeps, %lu ms tone, %lu ms short pause, %u%% volume, %u Hz; every %u beeps use a %u ms long pause.\n",
@@ -3525,16 +3525,18 @@ void updateDebugDididi() {
   speakerSilence();
   debugDididiToneOn = false;
   --debugDididiRemaining;
-  ++debugDididiCompleted;
   if (debugDididiRemaining == 0) {
     debugDididiActive = false;
     speakerStop();
     Serial.println("[audio] DI-DI-DI test finished.");
   } else {
-    const bool useLongPause =
-        (debugDididiCompleted % debugDididiLongEvery) == 0;
-    const uint16_t pauseDuration =
-        useLongPause ? debugDididiLongPauseMs : debugDididiShortPauseMs;
+    uint16_t pauseDuration = debugDididiShortPauseMs;
+    if (debugDididiShortPausesSinceLong >= debugDididiLongEvery) {
+      pauseDuration = debugDididiLongPauseMs;
+      debugDididiShortPausesSinceLong = 0;
+    } else {
+      ++debugDididiShortPausesSinceLong;
+    }
     debugDididiNextStepMs = now + pauseDuration;
   }
 }
