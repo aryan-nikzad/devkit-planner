@@ -33,11 +33,11 @@ constexpr uint8_t SPEAKER_VOLUME_PERCENT = 30; // Default AUX input amplitude; a
 constexpr bool AUDIO_SAFEGUARD_DEFAULT = true; // Enabled by default and persisted in Preferences.
 constexpr uint8_t AUDIO_SAFEGUARD_MAX_PERCENT = 30;
 constexpr uint16_t DIDIDI_FREQUENCY_HZ = 1600;
-constexpr uint16_t DIDIDI_REPEAT_COUNT = 4;
-constexpr uint16_t DIDIDI_TONE_MS = 250;
-constexpr uint16_t DIDIDI_SHORT_PAUSE_MS = 50;
+constexpr uint16_t DIDIDI_REPEAT_COUNT = 12;
+constexpr uint16_t DIDIDI_TONE_MS = 100;
+constexpr uint16_t DIDIDI_SHORT_PAUSE_MS = 25;
 constexpr uint8_t DIDIDI_VOLUME_PERCENT = 20;
-constexpr uint16_t DIDIDI_LONG_EVERY = 4; // Insert one long pause after every four short pauses.
+constexpr uint16_t DIDIDI_LONG_EVERY = 3; // Insert one long pause after every three short pauses.
 constexpr uint16_t DIDIDI_LONG_PAUSE_MS = 500;
 
 // Time and locale.
