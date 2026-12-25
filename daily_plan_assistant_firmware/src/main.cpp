@@ -414,8 +414,11 @@ uint32_t debugToneStopMillis = 0;
 bool debugDididiActive = false;
 uint16_t debugDididiRemaining = 0;
 uint16_t debugDididiToneDurationMs = Config::DIDIDI_TONE_MS;
-uint16_t debugDididiPauseMs = Config::DIDIDI_PAUSE_MS;
+uint16_t debugDididiShortPauseMs = Config::DIDIDI_SHORT_PAUSE_MS;
 uint16_t debugDididiFrequency = Config::DIDIDI_FREQUENCY_HZ;
+uint16_t debugDididiLongEvery = Config::DIDIDI_LONG_EVERY;
+uint16_t debugDididiLongPauseMs = Config::DIDIDI_LONG_PAUSE_MS;
+uint16_t debugDididiCompleted = 0;
 uint32_t debugDididiNextStepMs = 0;
 bool debugDididiToneOn = false;
 bool debugRelayPulseActive = false;
@@ -2772,8 +2775,8 @@ void printUartHelp() {
   Serial.println("audio safeguard [on|off]     Persistently cap ALL audio output at 30%");
   Serial.println("volume <0-100>               Set speaker/AUX signal amplitude");
   Serial.println("beep [hz] [ms] [volume]      Play one test tone; optional volume 0-100");
-  Serial.println("dididi [count tone_ms pause_ms [volume [freq_hz]]]");
-  Serial.println("                              Default: 10 x 250 ms, 250 ms pause, 30%, 1600 Hz");
+  Serial.println("dididi [count] [tone_ms] [short_pause_ms] [volume] [freq_hz] [long_every] [long_pause_ms]");
+  Serial.println("                              Default: dididi 4 250 50 20 1600 4 500");
   Serial.println("stop                         Stop a debug audio test");
   Serial.println("freq <hz> / duty <pct>       Legacy LCD contrast controls");
   Serial.println("pwm <hz> <pct> / on / off    LCD contrast PWM; active LOW (default 36 kHz)");
@@ -2915,8 +2918,8 @@ bool setLcdBacklightMode(LcdBacklightMode mode) {
   }
 
   pinMode(Config::LCD_BACKLIGHT, OUTPUT);
-  // Direct GPIO mode: HIGH = ON, LOW = OFF (per the user's hardware wiring).
-  digitalWrite(Config::LCD_BACKLIGHT, mode == LcdBacklightMode::ON ? HIGH : LOW);
+  // Active-LOW direct mode: LOW = ON, HIGH = OFF.
+  digitalWrite(Config::LCD_BACKLIGHT, mode == LcdBacklightMode::ON ? LOW : HIGH);
   lcdBacklightMode = mode;
   return true;
 }
@@ -3120,9 +3123,9 @@ void processUartCommand(String command) {
       Serial.printf("[lcd] Backlight: PWM, %u%% at %lu Hz.\n", lcdBacklightPercent,
                     static_cast<unsigned long>(lcdBacklightFrequency));
     } else if (lcdBacklightMode == LcdBacklightMode::ON) {
-      Serial.println("[lcd] Backlight: ON (GPIO HIGH, PWM detached).");
+      Serial.println("[lcd] Backlight: ON (GPIO LOW, PWM detached).");
     } else {
-      Serial.println("[lcd] Backlight: OFF (GPIO LOW, PWM detached).");
+      Serial.println("[lcd] Backlight: OFF (GPIO HIGH, PWM detached).");
     }
   } else if (lower.startsWith("backlight hz ")) {
     long frequency = lower.substring(13).toInt();
@@ -3153,11 +3156,11 @@ void processUartCommand(String command) {
     String value = lower.substring(10);
     if (value == "on") {
       if (setLcdBacklightMode(LcdBacklightMode::ON)) {
-        Serial.println("[lcd] Backlight ON (GPIO HIGH; PWM detached).");
+        Serial.println("[lcd] Backlight ON (GPIO LOW; PWM detached).");
       }
     } else if (value == "off") {
       if (setLcdBacklightMode(LcdBacklightMode::OFF)) {
-        Serial.println("[lcd] Backlight OFF (GPIO LOW; PWM detached).");
+        Serial.println("[lcd] Backlight OFF (GPIO HIGH; PWM detached).");
       }
     } else if (value == "pwm") {
       if (setLcdBacklightMode(LcdBacklightMode::PWM)) {
@@ -3246,9 +3249,11 @@ void processUartCommand(String command) {
     unsigned long values[5] = {
       Config::DIDIDI_REPEAT_COUNT,
       Config::DIDIDI_TONE_MS,
-      Config::DIDIDI_PAUSE_MS,
+      Config::DIDIDI_SHORT_PAUSE_MS,
       Config::DIDIDI_VOLUME_PERCENT,
-      Config::DIDIDI_FREQUENCY_HZ
+      Config::DIDIDI_FREQUENCY_HZ,
+      Config::DIDIDI_LONG_EVERY,
+      Config::DIDIDI_LONG_PAUSE_MS
     };
     bool valid = true;
     if (lower != "dididi") {
@@ -3260,13 +3265,13 @@ void processUartCommand(String command) {
       uint8_t argumentCount = 0;
       for (char *token = strtok_r(argsBuffer, " \t", &savePointer);
            token != nullptr; token = strtok_r(nullptr, " \t", &savePointer)) {
-        if (argumentCount >= 5) { valid = false; break; }
+        if (argumentCount >= 7) { valid = false; break; }
         char *endPointer = nullptr;
         unsigned long parsedValue = strtoul(token, &endPointer, 10);
         if (endPointer == token || *endPointer != '\0') { valid = false; break; }
         values[argumentCount++] = parsedValue;
       }
-      if (argumentCount < 3) valid = false;
+      if (argumentCount < 7) valid = false;
     }
 
     if (isAlarmState() || debugToneActive || debugDididiActive) {
@@ -3274,8 +3279,10 @@ void processUartCommand(String command) {
     } else if (!valid || values[0] < 1 || values[0] > 255 ||
                values[1] < 10 || values[1] > 5000 ||
                values[2] > 5000 || values[3] > 100 ||
-               values[4] < 100 || values[4] > 5000) {
-      Serial.println("Usage: dididi [count] [tone_ms] [pause_ms] [volume] [freq_hz]");
+               values[4] < 100 || values[4] > 5000 ||
+               values[5] < 1 || values[5] > 255 ||
+               values[6] > 10000) {
+      Serial.println("Usage: dididi <count> <tone_ms> <short_pause_ms> <volume> <freq_hz> <long_every> <long_pause_ms>");
     } else {
       speakerVolumeOverridePercent = static_cast<uint8_t>(values[3]);
       if (audioSafeguardEnabled &&
@@ -3285,13 +3292,16 @@ void processUartCommand(String command) {
       debugDididiActive = true;
       debugDididiRemaining = static_cast<uint16_t>(values[0]);
       debugDididiToneDurationMs = static_cast<uint16_t>(values[1]);
-      debugDididiPauseMs = static_cast<uint16_t>(values[2]);
+      debugDididiShortPauseMs = static_cast<uint16_t>(values[2]);
       debugDididiFrequency = static_cast<uint16_t>(values[4]);
+      debugDididiLongEvery = static_cast<uint16_t>(values[5]);
+      debugDididiLongPauseMs = static_cast<uint16_t>(values[6]);
+      debugDididiCompleted = 0;
       debugDididiToneOn = false;
       debugDididiNextStepMs = millis();
-      Serial.printf("[audio] DI-DI-DI: %lu beeps, %lu ms each, %lu ms pause, %u Hz, %u%% effective volume.\n",
-                    values[0], values[1], values[2], debugDididiFrequency,
-                    effectiveAudioVolumePercent());
+      Serial.printf("[audio] DI-DI-DI: %lu beeps, %lu ms tone, %lu ms short pause, %u%% volume, %u Hz; every %u beeps use a %u ms long pause.\n",
+                    values[0], values[1], values[2], effectiveAudioVolumePercent(),
+                    debugDididiFrequency, debugDididiLongEvery, debugDididiLongPauseMs);
     }
   } else if (lower == "stop") {
     if (isAlarmState()) {
@@ -3515,12 +3525,17 @@ void updateDebugDididi() {
   speakerSilence();
   debugDididiToneOn = false;
   --debugDididiRemaining;
+  ++debugDididiCompleted;
   if (debugDididiRemaining == 0) {
     debugDididiActive = false;
     speakerStop();
     Serial.println("[audio] DI-DI-DI test finished.");
   } else {
-    debugDididiNextStepMs = now + debugDididiPauseMs;
+    const bool useLongPause =
+        (debugDididiCompleted % debugDididiLongEvery) == 0;
+    const uint16_t pauseDuration =
+        useLongPause ? debugDididiLongPauseMs : debugDididiShortPauseMs;
+    debugDididiNextStepMs = now + pauseDuration;
   }
 }
 
@@ -3861,7 +3876,7 @@ void setupHardware() {
   lcdBacklightPercent = Config::LCD_BACKLIGHT_PERCENT;
   lcdBacklightMode = LcdBacklightMode::ON;
   pinMode(Config::LCD_BACKLIGHT, OUTPUT);
-  digitalWrite(Config::LCD_BACKLIGHT, HIGH); // Direct mode: backlight ON, PWM detached.
+  digitalWrite(Config::LCD_BACKLIGHT, LOW); // Active-LOW direct mode: backlight ON, PWM detached.
 
   digitalWrite(Config::RELAY_LEFT, HIGH);
   digitalWrite(Config::RELAY_RIGHT, HIGH);
