@@ -37,7 +37,6 @@ constexpr uint16_t DIDIDI_REPEAT_COUNT = 4;
 constexpr uint16_t DIDIDI_TONE_MS = 250;
 constexpr uint16_t DIDIDI_SHORT_PAUSE_MS = 50;
 constexpr uint8_t DIDIDI_VOLUME_PERCENT = 20;
-constexpr uint16_t DIDIDI_FREQUENCY_HZ = 1600;
 constexpr uint16_t DIDIDI_LONG_EVERY = 4; // Replace every fourth short pause with a long pause.
 constexpr uint16_t DIDIDI_LONG_PAUSE_MS = 500;
 
