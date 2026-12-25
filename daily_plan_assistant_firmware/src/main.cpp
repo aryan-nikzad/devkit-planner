@@ -3271,7 +3271,7 @@ void processUartCommand(String command) {
         if (endPointer == token || *endPointer != '\0') { valid = false; break; }
         values[argumentCount++] = parsedValue;
       }
-      if (argumentCount < 7) valid = false;
+      if (argumentCount == 0) valid = false;
     }
 
     if (isAlarmState() || debugToneActive || debugDididiActive) {
