@@ -3246,7 +3246,7 @@ void processUartCommand(String command) {
       }
     }
   } else if (lower == "dididi" || lower.startsWith("dididi ")) {
-    unsigned long values[5] = {
+    unsigned long values[7] = {
       Config::DIDIDI_REPEAT_COUNT,
       Config::DIDIDI_TONE_MS,
       Config::DIDIDI_SHORT_PAUSE_MS,
