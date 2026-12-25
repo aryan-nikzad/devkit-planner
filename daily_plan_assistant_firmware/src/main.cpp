@@ -113,6 +113,10 @@ void wakeLight(bool enabled) {
   digitalWrite(Config::RELAY_RIGHT, level);
 }
 
+void setWakeRelay(uint8_t pin, bool enabled) {
+  digitalWrite(pin, enabled ? LOW : HIGH); // Relay modules are active LOW.
+}
+
 // Apply the requested amplitude by varying PWM pulse width. The AUX input is
 // AC-coupled; this attenuates the tone's fundamental before it reaches the amp.
 void speakerApplyVolume() {
@@ -2776,13 +2780,13 @@ void printUartHelp() {
   Serial.println("volume <0-100>               Set speaker/AUX signal amplitude");
   Serial.println("beep [hz] [ms] [volume]      Play one test tone; optional volume 0-100");
   Serial.println("dididi [count] [tone_ms] [short_pause_ms] [volume] [freq_hz] [long_every] [long_pause_ms]");
-  Serial.println("                              Default: dididi 4 250 50 20 1600 4 500");
+  Serial.println("                              Default: dididi 12 100 25 20 1600 3 500");
   Serial.println("stop                         Stop a debug audio test");
   Serial.println("freq <hz> / duty <pct>       Legacy LCD contrast controls");
   Serial.println("pwm <hz> <pct> / on / off    LCD contrast PWM; active LOW (default 36 kHz)");
   Serial.println("relay pulse [ms] or tr [ms]  Pulse both relays together (sleep/start only)");
   Serial.println("verbose on|off               Print LCD text and physical C/D button presses");
-  Serial.println("Terminal: echo | Backspace | arrows edit / browse command history");
+  Serial.println("Terminal: echo | Backspace | Delete | arrows edit / browse command history");
   Serial.println("================================\n");
 }
 
@@ -3552,7 +3556,23 @@ void serviceUartConsole() {
       else uartEscapeState = 0;
       continue;
     }
+    if (uartEscapeState == 4) {
+      if (c == '~' && uartCursorPosition < uartLineLength) {
+        uartHistoryOffset = -1;
+        memmove(uartLineBuffer + uartCursorPosition,
+                uartLineBuffer + uartCursorPosition + 1,
+                uartLineLength - uartCursorPosition);
+        --uartLineLength;
+        redrawUartInputLine();
+      }
+      uartEscapeState = 0;
+      continue;
+    }
     if (uartEscapeState == 2 || uartEscapeState == 3) {
+      if (uartEscapeState == 2 && c == '3') {
+        uartEscapeState = 4; // Delete key: ESC [ 3 ~
+        continue;
+      }
       if (c == 'A') recallUartHistory(-1);       // Arrow Up
       else if (c == 'B') recallUartHistory(1);   // Arrow Down
       else if (c == 'D' && uartCursorPosition > 0) {
@@ -3910,6 +3930,74 @@ void setupFilesystem() {
   prayerTimes.load();
 }
 
+void runStartupSystemTest() {
+  setLcdRows("RUN SYSTEM TEST?", "D=YES C=SKIP");
+  Serial.println("[test] Startup system test? Press D for yes or C to skip.");
+
+  Button choice = Button::NONE;
+  while (choice == Button::NONE) {
+    choice = readButton();
+    delay(5);
+  }
+
+  if (choice != Button::D) {
+    Serial.println("[test] Startup system test skipped.");
+    showMessage(currentMessage);
+    return;
+  }
+
+  Serial.println("[test] Running startup audio and relay checks.");
+
+  // Use the same DIDIDI defaults and volume policy as the UART command.
+  setLcdRows("AUDIO OUTPUT", "DIDIDI TEST");
+  speakerVolumeOverridePercent = Config::DIDIDI_VOLUME_PERCENT;
+  uint16_t shortPausesSinceLong = 0;
+
+  for (uint16_t i = 0; i < Config::DIDIDI_REPEAT_COUNT; ++i) {
+    speakerTone(Config::DIDIDI_FREQUENCY_HZ);
+    delay(Config::DIDIDI_TONE_MS);
+    speakerSilence();
+
+    if (i + 1 < Config::DIDIDI_REPEAT_COUNT) {
+      uint16_t pauseDuration = Config::DIDIDI_SHORT_PAUSE_MS;
+      if (shortPausesSinceLong >= Config::DIDIDI_LONG_EVERY) {
+        pauseDuration = Config::DIDIDI_LONG_PAUSE_MS;
+        shortPausesSinceLong = 0;
+      } else {
+        ++shortPausesSinceLong;
+      }
+      delay(pauseDuration);
+    }
+  }
+  speakerStop();
+
+  // Test the left and right active-LOW relay outputs separately.
+  setLcdRows("LEFT OUTPUT", "3 FLASHES");
+  setWakeRelay(Config::RELAY_RIGHT, false);
+  for (uint8_t i = 0; i < 3; ++i) {
+    setWakeRelay(Config::RELAY_LEFT, true);
+    delay(250);
+    setWakeRelay(Config::RELAY_LEFT, false);
+    delay(250);
+  }
+
+  delay(500);
+
+  setLcdRows("RIGHT OUTPUT", "3 FLASHES");
+  for (uint8_t i = 0; i < 3; ++i) {
+    setWakeRelay(Config::RELAY_RIGHT, true);
+    delay(250);
+    setWakeRelay(Config::RELAY_RIGHT, false);
+    delay(250);
+  }
+
+  wakeLight(false);
+  setLcdRows("SYSTEM TEST", "COMPLETE");
+  Serial.println("[test] Startup system test completed.");
+  delay(500);
+  showMessage(currentMessage);
+}
+
 void setup() {
   setCpuFrequencyMhz(80); // Keep the ESP32-S3 CPU at 80 MHz.
 
@@ -3972,6 +4060,8 @@ void setup() {
   // Apply the saved Wi-Fi policy after clock/network initialization.
   if (wifiAutoShutdown) wifiPowerOff();
   else Serial.println("[wifi] Kept enabled by saved startup policy.");
+
+  runStartupSystemTest();
 
   Serial.println("[uart] Debug console ready at 115200 baud. Type HELP.");
   printUartHelp();
