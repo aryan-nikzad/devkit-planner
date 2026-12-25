@@ -383,7 +383,7 @@ bool lcdContrastEnabled = true;
 uint32_t lcdContrastFrequency = Config::LCD_PWM_HZ;
 enum class LcdBacklightMode : uint8_t { PWM, ON, OFF };
 uint8_t lcdBacklightPercent = Config::LCD_BACKLIGHT_PERCENT;
-LcdBacklightMode lcdBacklightMode = LcdBacklightMode::PWM;
+LcdBacklightMode lcdBacklightMode = LcdBacklightMode::ON;
 bool lcdBacklightPwmAttached = false;
 uint32_t lcdBacklightFrequency = Config::LCD_BACKLIGHT_PWM_HZ;
 
@@ -2868,8 +2868,8 @@ bool setLcdBacklightMode(LcdBacklightMode mode) {
   }
 
   pinMode(Config::LCD_BACKLIGHT, OUTPUT);
-  // The LCD backlight circuit is active LOW: LOW = ON, HIGH = OFF.
-  digitalWrite(Config::LCD_BACKLIGHT, mode == LcdBacklightMode::ON ? LOW : HIGH);
+  // Direct GPIO mode: HIGH = ON, LOW = OFF (per the user's hardware wiring).
+  digitalWrite(Config::LCD_BACKLIGHT, mode == LcdBacklightMode::ON ? HIGH : LOW);
   lcdBacklightMode = mode;
   return true;
 }
@@ -3073,9 +3073,9 @@ void processUartCommand(String command) {
       Serial.printf("[lcd] Backlight: PWM, %u%% at %lu Hz.\n", lcdBacklightPercent,
                     static_cast<unsigned long>(lcdBacklightFrequency));
     } else if (lcdBacklightMode == LcdBacklightMode::ON) {
-      Serial.println("[lcd] Backlight: ON (GPIO LOW, PWM detached).");
+      Serial.println("[lcd] Backlight: ON (GPIO HIGH, PWM detached).");
     } else {
-      Serial.println("[lcd] Backlight: OFF (GPIO HIGH, PWM detached).");
+      Serial.println("[lcd] Backlight: OFF (GPIO LOW, PWM detached).");
     }
   } else if (lower.startsWith("backlight hz ")) {
     long frequency = lower.substring(13).toInt();
@@ -3106,11 +3106,11 @@ void processUartCommand(String command) {
     String value = lower.substring(10);
     if (value == "on") {
       if (setLcdBacklightMode(LcdBacklightMode::ON)) {
-        Serial.println("[lcd] Backlight ON (GPIO LOW; PWM detached).");
+        Serial.println("[lcd] Backlight ON (GPIO HIGH; PWM detached).");
       }
     } else if (value == "off") {
       if (setLcdBacklightMode(LcdBacklightMode::OFF)) {
-        Serial.println("[lcd] Backlight OFF (GPIO HIGH; PWM detached).");
+        Serial.println("[lcd] Backlight OFF (GPIO LOW; PWM detached).");
       }
     } else if (value == "pwm") {
       if (setLcdBacklightMode(LcdBacklightMode::PWM)) {
@@ -3723,7 +3723,7 @@ void initializeClockAndNetwork() {
 
 void setupHardware() {
   pinMode(Config::LCD_BACKLIGHT, OUTPUT);
-  digitalWrite(Config::LCD_BACKLIGHT, HIGH); // Active LOW; keep off until PWM is configured.
+  digitalWrite(Config::LCD_BACKLIGHT, HIGH); // Default direct mode: backlight ON, PWM detached.
 
   digitalWrite(Config::RELAY_LEFT, HIGH);
   digitalWrite(Config::RELAY_RIGHT, HIGH);
@@ -3741,8 +3741,8 @@ void setupHardware() {
   const uint32_t maxDuty = (1UL << Config::LCD_PWM_BITS) - 1;
   pwmWriteDuty(Config::LCD_CONTRAST, LCD_PWM_CHANNEL,
                (Config::LCD_CONTRAST_PERCENT * maxDuty) / 100);
-  if (!setLcdBacklightMode(LcdBacklightMode::PWM)) {
-    Serial.println("[display] Backlight PWM initialization failed.");
+  if (!setLcdBacklightMode(LcdBacklightMode::ON)) {
+    Serial.println("[display] Backlight direct-ON initialization failed.");
   }
   lcd.clear();
   showMessage("DAILY PLAN / STARTING...");
