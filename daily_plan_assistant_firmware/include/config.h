@@ -29,7 +29,14 @@ constexpr uint8_t RELAY_RIGHT = 42;
 // GPIO 1 is the existing tested PWM tone output connected to the amplifier AUX input.
 constexpr uint8_t SPEAKER = 1;
 constexpr uint8_t SPEAKER_PWM_BITS = 10;
-constexpr uint8_t SPEAKER_VOLUME_PERCENT = 20; // Conservative AUX input amplitude; adjustable from UART.
+constexpr uint8_t SPEAKER_VOLUME_PERCENT = 30; // Default AUX input amplitude; adjustable from UART.
+constexpr bool AUDIO_SAFEGUARD_DEFAULT = true; // Enabled by default and persisted in Preferences.
+constexpr uint8_t AUDIO_SAFEGUARD_MAX_PERCENT = 30;
+constexpr uint16_t DIDIDI_FREQUENCY_HZ = 1600;
+constexpr uint16_t DIDIDI_REPEAT_COUNT = 10;
+constexpr uint16_t DIDIDI_TONE_MS = 250;
+constexpr uint16_t DIDIDI_PAUSE_MS = 250;
+constexpr uint8_t DIDIDI_VOLUME_PERCENT = 30;
 
 // Time and locale.
 constexpr char POSIX_TIMEZONE[] = "IRST-3:30"; // Shahrekord / Iran standard time, UTC+03:30
