@@ -9,11 +9,11 @@ constexpr uint8_t LCD_D4 = 16;
 constexpr uint8_t LCD_D5 = 15;
 constexpr uint8_t LCD_D6 = 7;
 constexpr uint8_t LCD_D7 = 6;
-constexpr uint8_t LCD_BACKLIGHT = 5; // Direct mode: HIGH = ON, LOW = OFF
+constexpr uint8_t LCD_BACKLIGHT = 5; // Active LOW: LOW = ON, HIGH = OFF
 constexpr uint8_t LCD_CONTRAST = 4;
 constexpr uint32_t LCD_PWM_HZ = 36000;
 constexpr uint8_t LCD_PWM_BITS = 10;
-constexpr uint8_t LCD_CONTRAST_PERCENT = 40;
+constexpr uint8_t LCD_CONTRAST_PERCENT = 60;
 constexpr uint32_t LCD_BACKLIGHT_PWM_HZ = 5000;
 constexpr uint8_t LCD_BACKLIGHT_PERCENT = 100;
 
@@ -33,10 +33,13 @@ constexpr uint8_t SPEAKER_VOLUME_PERCENT = 30; // Default AUX input amplitude; a
 constexpr bool AUDIO_SAFEGUARD_DEFAULT = true; // Enabled by default and persisted in Preferences.
 constexpr uint8_t AUDIO_SAFEGUARD_MAX_PERCENT = 30;
 constexpr uint16_t DIDIDI_FREQUENCY_HZ = 1600;
-constexpr uint16_t DIDIDI_REPEAT_COUNT = 10;
+constexpr uint16_t DIDIDI_REPEAT_COUNT = 4;
 constexpr uint16_t DIDIDI_TONE_MS = 250;
-constexpr uint16_t DIDIDI_PAUSE_MS = 250;
-constexpr uint8_t DIDIDI_VOLUME_PERCENT = 30;
+constexpr uint16_t DIDIDI_SHORT_PAUSE_MS = 50;
+constexpr uint8_t DIDIDI_VOLUME_PERCENT = 20;
+constexpr uint16_t DIDIDI_FREQUENCY_HZ = 1600;
+constexpr uint16_t DIDIDI_LONG_EVERY = 4; // Replace every fourth short pause with a long pause.
+constexpr uint16_t DIDIDI_LONG_PAUSE_MS = 500;
 
 // Time and locale.
 constexpr char POSIX_TIMEZONE[] = "IRST-3:30"; // Shahrekord / Iran standard time, UTC+03:30
