@@ -18,8 +18,9 @@ constexpr uint32_t LCD_BACKLIGHT_PWM_HZ = 5000;
 constexpr uint8_t LCD_BACKLIGHT_PERCENT = 100;
 
 // Buttons are wired GPIO -> button -> GND (active LOW).
-constexpr uint8_t BUTTON_C = 12;
-constexpr uint8_t BUTTON_D = 13;
+constexpr uint8_t BUTTON_C = 12;  // Daily-plan alternative / NO.
+constexpr uint8_t BUTTON_D = 13;  // Daily-plan YES / DONE / CONTINUE.
+constexpr uint8_t BUTTON_3 = 14;  // Hardware diagnostics only; not mapped to routine actions.
 constexpr uint16_t BUTTON_DEBOUNCE_MS = 35;
 
 // Both relays are active LOW and are driven together as redundant wake-light outputs.
