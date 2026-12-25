@@ -9,7 +9,7 @@ constexpr uint8_t LCD_D4 = 16;
 constexpr uint8_t LCD_D5 = 15;
 constexpr uint8_t LCD_D6 = 7;
 constexpr uint8_t LCD_D7 = 6;
-constexpr uint8_t LCD_BACKLIGHT = 5; // Active LOW
+constexpr uint8_t LCD_BACKLIGHT = 5; // Direct mode: HIGH = ON, LOW = OFF
 constexpr uint8_t LCD_CONTRAST = 4;
 constexpr uint32_t LCD_PWM_HZ = 36000;
 constexpr uint8_t LCD_PWM_BITS = 10;
