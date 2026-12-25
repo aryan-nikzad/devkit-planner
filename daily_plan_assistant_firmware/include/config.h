@@ -18,8 +18,8 @@ constexpr uint32_t LCD_BACKLIGHT_PWM_HZ = 5000;
 constexpr uint8_t LCD_BACKLIGHT_PERCENT = 100;
 
 // Buttons are wired GPIO -> button -> GND (active LOW).
-constexpr uint8_t BUTTON_C = 9;
-constexpr uint8_t BUTTON_D = 10;
+constexpr uint8_t BUTTON_C = 12;
+constexpr uint8_t BUTTON_D = 13;
 constexpr uint16_t BUTTON_DEBOUNCE_MS = 35;
 
 // Both relays are active LOW and are driven together as redundant wake-light outputs.
