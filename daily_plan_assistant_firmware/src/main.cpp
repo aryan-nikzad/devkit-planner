@@ -39,7 +39,19 @@ constexpr uint8_t SPEAKER_PWM_CHANNEL = 1;
 constexpr uint8_t BACKLIGHT_PWM_CHANNEL = 2;
 bool speakerAttached = false;
 uint8_t speakerVolumePercent = Config::SPEAKER_VOLUME_PERCENT;
+constexpr uint8_t NO_AUDIO_VOLUME_OVERRIDE = 255;
+uint8_t speakerVolumeOverridePercent = NO_AUDIO_VOLUME_OVERRIDE;
+bool audioSafeguardEnabled = Config::AUDIO_SAFEGUARD_DEFAULT;
 uint16_t speakerCurrentFrequency = 0;
+
+uint8_t effectiveAudioVolumePercent() {
+  uint8_t requested = speakerVolumeOverridePercent == NO_AUDIO_VOLUME_OVERRIDE
+      ? speakerVolumePercent : speakerVolumeOverridePercent;
+  if (audioSafeguardEnabled && requested > Config::AUDIO_SAFEGUARD_MAX_PERCENT) {
+    requested = Config::AUDIO_SAFEGUARD_MAX_PERCENT;
+  }
+  return requested;
+}
 
 bool pwmAttachPin(uint8_t pin, uint8_t channel, uint32_t frequency, uint8_t resolution) {
 #if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
@@ -106,12 +118,13 @@ void wakeLight(bool enabled) {
 void speakerApplyVolume() {
   if (!speakerAttached || speakerCurrentFrequency == 0) return;
   const uint32_t maxDuty = (1UL << Config::SPEAKER_PWM_BITS) - 1UL;
-  if (speakerVolumePercent == 0) {
+  const uint8_t effectiveVolume = effectiveAudioVolumePercent();
+  if (effectiveVolume == 0) {
     pwmWriteDuty(Config::SPEAKER, SPEAKER_PWM_CHANNEL, 0);
     return;
   }
 
-  const float amplitude = static_cast<float>(speakerVolumePercent) / 100.0f;
+  const float amplitude = static_cast<float>(effectiveVolume) / 100.0f;
   const float dutyRatio = asinf(amplitude) / 3.14159265358979323846f;
   uint32_t duty = static_cast<uint32_t>(dutyRatio * maxDuty + 0.5f);
   if (duty > maxDuty / 2UL) duty = maxDuty / 2UL;
@@ -125,7 +138,7 @@ void speakerSilence() {
 }
 
 void speakerTone(uint16_t frequency) {
-  if (frequency == 0 || speakerVolumePercent == 0) {
+  if (frequency == 0 || effectiveAudioVolumePercent() == 0) {
     speakerSilence();
     return;
   }
@@ -155,8 +168,33 @@ void speakerStop() {
     speakerAttached = false;
   }
   speakerCurrentFrequency = 0;
+  speakerVolumeOverridePercent = NO_AUDIO_VOLUME_OVERRIDE;
   pinMode(Config::SPEAKER, OUTPUT);
   digitalWrite(Config::SPEAKER, LOW);
+}
+
+void setAudioSafeguard(bool enabled) {
+  audioSafeguardEnabled = enabled;
+  if (enabled) {
+    if (speakerVolumePercent > Config::AUDIO_SAFEGUARD_MAX_PERCENT) {
+      speakerVolumePercent = Config::AUDIO_SAFEGUARD_MAX_PERCENT;
+    }
+    if (speakerVolumeOverridePercent != NO_AUDIO_VOLUME_OVERRIDE &&
+        speakerVolumeOverridePercent > Config::AUDIO_SAFEGUARD_MAX_PERCENT) {
+      speakerVolumeOverridePercent = Config::AUDIO_SAFEGUARD_MAX_PERCENT;
+    }
+  }
+  speakerApplyVolume();
+
+  const size_t written = preferences.putBool("audio_guard", enabled);
+  if (written == 0) {
+    Serial.printf("[audio] Safeguard %s in RAM, but saving to Preferences failed.\\n",
+                  enabled ? "enabled" : "disabled");
+  } else {
+    Serial.printf("[audio] Safeguard %s and saved. Maximum output: %u%%.\\n",
+                  enabled ? "ENABLED" : "DISABLED",
+                  enabled ? Config::AUDIO_SAFEGUARD_MAX_PERCENT : 100);
+  }
 }
 
 // -----------------------------------------------------------------------------
@@ -375,8 +413,9 @@ bool debugToneActive = false;
 uint32_t debugToneStopMillis = 0;
 bool debugDididiActive = false;
 uint16_t debugDididiRemaining = 0;
-uint16_t debugDididiToneDurationMs = 120;
-uint16_t debugDididiPauseMs = 120;
+uint16_t debugDididiToneDurationMs = Config::DIDIDI_TONE_MS;
+uint16_t debugDididiPauseMs = Config::DIDIDI_PAUSE_MS;
+uint16_t debugDididiFrequency = Config::DIDIDI_FREQUENCY_HZ;
 uint32_t debugDididiNextStepMs = 0;
 bool debugDididiToneOn = false;
 bool debugRelayPulseActive = false;
@@ -2730,9 +2769,11 @@ void printUartHelp() {
   Serial.println("contrast hz <1000-40000>     Set contrast PWM frequency");
   Serial.println("backlight <pwm|on|off|0-100> Set backlight mode / PWM brightness");
   Serial.println("backlight hz <500-30000>     Set backlight PWM frequency");
+  Serial.println("audio safeguard [on|off]     Persistently cap ALL audio output at 30%");
   Serial.println("volume <0-100>               Set speaker/AUX signal amplitude");
   Serial.println("beep [hz] [ms] [volume]      Play one test tone; optional volume 0-100");
-  Serial.println("dididi [count tone_ms pause_ms] Custom repeated beeps (default: 4 120 120)");
+  Serial.println("dididi [count tone_ms pause_ms [volume [freq_hz]]]");
+  Serial.println("                              Default: 10 x 250 ms, 250 ms pause, 30%, 1600 Hz");
   Serial.println("stop                         Stop a debug audio test");
   Serial.println("freq <hz> / duty <pct>       Legacy LCD contrast controls");
   Serial.println("pwm <hz> <pct> / on / off    LCD contrast PWM; active LOW (default 36 kHz)");
@@ -2783,7 +2824,9 @@ void printDebugStatus() {
     debugRelayPulseActive ? "DEBUG PULSE" : (wakeAlarmActive ? "WAKE SEQUENCE" : "IDLE/APP CONTROL"),
     debugToneActive ? "DEBUG TONE" :
       (debugDididiActive ? "DEBUG DIDIDI" : (isAlarmState() ? "ALARM" : "IDLE")));
-  Serial.printf("Audio signal amplitude: %u%%\n", speakerVolumePercent);
+  Serial.printf("Audio volume: %u%% requested, %u%% effective | Safeguard: %s\n",
+                speakerVolumePercent, effectiveAudioVolumePercent(),
+                audioSafeguardEnabled ? "ON (30% maximum)" : "OFF");
   if (getLocalTimeSafe(local)) {
     Serial.printf("Weekday: %d (0=Sun) | NTP: %s | Debug clock: %s\n",
       local.tm_wday, wifiReady ? "connected" : "offline", debugClockEnabled ? "ON" : "OFF");
@@ -3168,44 +3211,87 @@ void processUartCommand(String command) {
     lcdContrastEnabled = true; applyLcdContrast(); Serial.println("[lcd] Contrast PWM ON (active LOW).");
   } else if (lower == "off") {
     lcdContrastEnabled = false; applyLcdContrast(); Serial.println("[lcd] Contrast OFF (GPIO HIGH).");
+  } else if (lower == "audio safeguard") {
+    Serial.printf("[audio] Safeguard: %s (maximum %u%%).\n",
+                  audioSafeguardEnabled ? "ON" : "OFF",
+                  audioSafeguardEnabled ? Config::AUDIO_SAFEGUARD_MAX_PERCENT : 100);
+  } else if (lower == "audio safeguard on") {
+    setAudioSafeguard(true);
+  } else if (lower == "audio safeguard off") {
+    setAudioSafeguard(false);
+  } else if (lower.startsWith("audio safeguard ")) {
+    Serial.println("Usage: audio safeguard [on|off]");
   } else if (lower == "volume" || lower.startsWith("volume ")) {
     if (lower == "volume") {
-      Serial.printf("[audio] Volume: %u%%\n", speakerVolumePercent);
+      Serial.printf("[audio] Volume: %u%% requested, %u%% effective.\n",
+                    speakerVolumePercent, effectiveAudioVolumePercent());
     } else {
       long percent = 0;
       if (!parsePercentValue(lower.substring(7), percent)) {
         Serial.println("Usage: volume <0..100>");
       } else {
+        const long requested = percent;
+        if (audioSafeguardEnabled && percent > Config::AUDIO_SAFEGUARD_MAX_PERCENT) {
+          percent = Config::AUDIO_SAFEGUARD_MAX_PERCENT;
+          Serial.printf("[audio] Safeguard limited requested volume %ld%% to %ld%%.\n",
+                        requested, percent);
+        }
         speakerVolumePercent = static_cast<uint8_t>(percent);
         speakerApplyVolume();
-        Serial.printf("[audio] AUX signal amplitude set to %u%%.\n", speakerVolumePercent);
+        Serial.printf("[audio] AUX signal amplitude: %u%% requested, %u%% effective.\n",
+                      speakerVolumePercent, effectiveAudioVolumePercent());
       }
     }
   } else if (lower == "dididi" || lower.startsWith("dididi ")) {
-    unsigned int repeatCount = 4;
-    unsigned int toneDuration = 120;
-    unsigned int pauseDuration = 120;
+    unsigned long values[5] = {
+      Config::DIDIDI_REPEAT_COUNT,
+      Config::DIDIDI_TONE_MS,
+      Config::DIDIDI_PAUSE_MS,
+      Config::DIDIDI_VOLUME_PERCENT,
+      Config::DIDIDI_FREQUENCY_HZ
+    };
     bool valid = true;
     if (lower != "dididi") {
-      char extra = 0;
-      valid = sscanf(lower.c_str(), "dididi %u %u %u %c",
-                     &repeatCount, &toneDuration, &pauseDuration, &extra) == 3;
+      String parameters = lower.substring(7);
+      parameters.trim();
+      char argsBuffer[96] = {0};
+      parameters.toCharArray(argsBuffer, sizeof(argsBuffer));
+      char *savePointer = nullptr;
+      uint8_t argumentCount = 0;
+      for (char *token = strtok_r(argsBuffer, " \t", &savePointer);
+           token != nullptr; token = strtok_r(nullptr, " \t", &savePointer)) {
+        if (argumentCount >= 5) { valid = false; break; }
+        char *endPointer = nullptr;
+        unsigned long parsedValue = strtoul(token, &endPointer, 10);
+        if (endPointer == token || *endPointer != '\0') { valid = false; break; }
+        values[argumentCount++] = parsedValue;
+      }
+      if (argumentCount < 3) valid = false;
     }
+
     if (isAlarmState() || debugToneActive || debugDididiActive) {
       Serial.println("[audio] Refused while an application alarm or audio test is active.");
-    } else if (!valid || repeatCount < 1 || repeatCount > 255 ||
-               toneDuration < 10 || toneDuration > 5000 ||
-               pauseDuration > 5000) {
-      Serial.println("Usage: dididi <count 1..255> <tone_ms 10..5000> <pause_ms 0..5000>");
+    } else if (!valid || values[0] < 1 || values[0] > 255 ||
+               values[1] < 10 || values[1] > 5000 ||
+               values[2] > 5000 || values[3] > 100 ||
+               values[4] < 100 || values[4] > 5000) {
+      Serial.println("Usage: dididi [count] [tone_ms] [pause_ms] [volume] [freq_hz]");
     } else {
+      speakerVolumeOverridePercent = static_cast<uint8_t>(values[3]);
+      if (audioSafeguardEnabled &&
+          speakerVolumeOverridePercent > Config::AUDIO_SAFEGUARD_MAX_PERCENT) {
+        speakerVolumeOverridePercent = Config::AUDIO_SAFEGUARD_MAX_PERCENT;
+      }
       debugDididiActive = true;
-      debugDididiRemaining = static_cast<uint16_t>(repeatCount);
-      debugDididiToneDurationMs = static_cast<uint16_t>(toneDuration);
-      debugDididiPauseMs = static_cast<uint16_t>(pauseDuration);
+      debugDididiRemaining = static_cast<uint16_t>(values[0]);
+      debugDididiToneDurationMs = static_cast<uint16_t>(values[1]);
+      debugDididiPauseMs = static_cast<uint16_t>(values[2]);
+      debugDididiFrequency = static_cast<uint16_t>(values[4]);
       debugDididiToneOn = false;
       debugDididiNextStepMs = millis();
-      Serial.printf("[audio] DI-DI-DI started: %u beeps, %u ms each, %u ms pause, volume %u%%.\n",
-                    repeatCount, toneDuration, pauseDuration, speakerVolumePercent);
+      Serial.printf("[audio] DI-DI-DI: %lu beeps, %lu ms each, %lu ms pause, %u Hz, %u%% effective volume.\n",
+                    values[0], values[1], values[2], debugDididiFrequency,
+                    effectiveAudioVolumePercent());
     }
   } else if (lower == "stop") {
     if (isAlarmState()) {
@@ -3401,6 +3487,7 @@ void updateDebugDididi() {
     debugDididiActive = false;
     debugDididiToneOn = false;
     debugDididiRemaining = 0;
+    speakerStop();
     return;
   }
   if (static_cast<int32_t>(now - debugDididiNextStepMs) < 0) return;
@@ -3412,7 +3499,7 @@ void updateDebugDididi() {
       Serial.println("[audio] DI-DI-DI test finished.");
       return;
     }
-    speakerTone(1050);
+    speakerTone(debugDididiFrequency);
     debugDididiToneOn = true;
     debugDididiNextStepMs = now + debugDididiToneDurationMs;
     return;
@@ -3761,8 +3848,13 @@ void initializeClockAndNetwork() {
 }
 
 void setupHardware() {
+  // Always start with the LCD contrast output and backlight enabled.
+  lcdContrastEnabled = true;
+  lcdContrastPercent = Config::LCD_CONTRAST_PERCENT;
+  lcdBacklightPercent = Config::LCD_BACKLIGHT_PERCENT;
+  lcdBacklightMode = LcdBacklightMode::ON;
   pinMode(Config::LCD_BACKLIGHT, OUTPUT);
-  digitalWrite(Config::LCD_BACKLIGHT, HIGH); // Default direct mode: backlight ON, PWM detached.
+  digitalWrite(Config::LCD_BACKLIGHT, HIGH); // Direct mode: backlight ON, PWM detached.
 
   digitalWrite(Config::RELAY_LEFT, HIGH);
   digitalWrite(Config::RELAY_RIGHT, HIGH);
@@ -3807,6 +3899,10 @@ void setup() {
 
   preferences.begin("daily-plan", false);
   wifiAutoShutdown = preferences.getBool("wifi_auto_off", true);
+  audioSafeguardEnabled = preferences.getBool("audio_guard", Config::AUDIO_SAFEGUARD_DEFAULT);
+  Serial.printf("[audio] Startup safeguard: %s (maximum %u%%).\n",
+                audioSafeguardEnabled ? "ON" : "OFF",
+                audioSafeguardEnabled ? Config::AUDIO_SAFEGUARD_MAX_PERCENT : 100);
   bool loaded = loadProgress();
   if (loaded) restoreSavedClock();
   setupFilesystem();
