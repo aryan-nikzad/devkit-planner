@@ -362,6 +362,7 @@ bool uartScreenTrace = false;
 char uartLineBuffer[160] = {0};
 uint8_t uartLineLength = 0;
 uint8_t uartCursorPosition = 0;
+uint8_t uartRenderedLineLength = 0;
 constexpr uint8_t UART_HISTORY_SIZE = 10;
 char uartHistory[UART_HISTORY_SIZE][160] = {{0}};
 char uartDraft[160] = {0};
@@ -3302,11 +3303,19 @@ void processUartCommand(String command) {
 void redrawUartInputLine() {
   const uint8_t length = static_cast<uint8_t>(strlen(uartLineBuffer));
   if (uartCursorPosition > length) uartCursorPosition = length;
+
+  // Use only basic CR, printable spaces and BS characters. This avoids
+  // sending ANSI escape sequences that some serial-monitor terminals display
+  // literally instead of interpreting.
+  const uint8_t clearTo = uartRenderedLineLength > length
+      ? uartRenderedLineLength : length;
+
   Serial.print("\r> ");
   Serial.print(uartLineBuffer);
-  Serial.print("\x1b[K");
-  const uint8_t moveLeft = length - uartCursorPosition;
-  if (moveLeft) Serial.printf("\x1b[%uD", moveLeft);
+  for (uint8_t i = length; i < clearTo; ++i) Serial.print(' ');
+  for (uint8_t i = uartCursorPosition; i < clearTo; ++i) Serial.write('\b');
+
+  uartRenderedLineLength = length;
 }
 
 void rememberUartCommand(const char *command) {
@@ -3364,6 +3373,7 @@ void submitUartLine() {
   uartLineLength = 0;
   uartCursorPosition = 0;
   uartLineBuffer[0] = '\0';
+  uartRenderedLineLength = 0;
   Serial.print("> ");
 }
 
@@ -3407,10 +3417,10 @@ void serviceUartConsole() {
       else if (c == 'B') recallUartHistory(1);   // Arrow Down
       else if (c == 'D' && uartCursorPosition > 0) {
         --uartCursorPosition;
-        Serial.print("\x1b[1D");
+        redrawUartInputLine();
       } else if (c == 'C' && uartCursorPosition < uartLineLength) {
         ++uartCursorPosition;
-        Serial.print("\x1b[1C");
+        redrawUartInputLine();
       }
       uartEscapeState = 0;
       continue;
@@ -3450,7 +3460,7 @@ void serviceUartConsole() {
       uartCursorPosition = 0;
       uartLineBuffer[0] = '\0';
       uartHistoryOffset = -1;
-      Serial.print("\r> \x1b[K");
+      redrawUartInputLine();
     } else if (c >= 32 && c <= 126) {
       if (uartLineLength < sizeof(uartLineBuffer) - 1) {
         uartHistoryOffset = -1;
