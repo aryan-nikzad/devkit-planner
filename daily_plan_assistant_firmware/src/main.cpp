@@ -381,8 +381,10 @@ uint32_t debugRelayPulseStopMillis = 0;
 uint8_t lcdContrastPercent = Config::LCD_CONTRAST_PERCENT;
 bool lcdContrastEnabled = true;
 uint32_t lcdContrastFrequency = Config::LCD_PWM_HZ;
+enum class LcdBacklightMode : uint8_t { PWM, ON, OFF };
 uint8_t lcdBacklightPercent = Config::LCD_BACKLIGHT_PERCENT;
-bool lcdBacklightEnabled = true;
+LcdBacklightMode lcdBacklightMode = LcdBacklightMode::PWM;
+bool lcdBacklightPwmAttached = false;
 uint32_t lcdBacklightFrequency = Config::LCD_BACKLIGHT_PWM_HZ;
 
 // Button debouncing.
@@ -2723,7 +2725,7 @@ void printUartHelp() {
   Serial.println("lcd LINE1|LINE2              Test a two-line LCD message");
   Serial.println("contrast <0-100>             Set LCD contrast duty");
   Serial.println("contrast hz <1000-40000>     Set contrast PWM frequency");
-  Serial.println("backlight <0-100|on|off>      Set LCD backlight brightness");
+  Serial.println("backlight <pwm|on|off|0-100> Set backlight mode / PWM brightness");
   Serial.println("backlight hz <500-30000>     Set backlight PWM frequency");
   Serial.println("volume <0-100>               Set speaker/AUX signal amplitude");
   Serial.println("beep [hz] [ms] [volume]      Play one test tone; optional volume 0-100");
@@ -2835,11 +2837,41 @@ void applyLcdContrast() {
 }
 
 void applyLcdBacklight() {
+  if (lcdBacklightMode != LcdBacklightMode::PWM || !lcdBacklightPwmAttached) return;
+
   const uint32_t maximum = (1UL << Config::LCD_PWM_BITS) - 1UL;
-  const uint32_t brightness = lcdBacklightEnabled ? lcdBacklightPercent : 0UL;
   // Active LOW: a smaller duty means more time at the backlight-on level.
-  const uint32_t duty = ((100UL - brightness) * maximum) / 100UL;
+  const uint32_t duty = ((100UL - lcdBacklightPercent) * maximum) / 100UL;
   pwmWriteDuty(Config::LCD_BACKLIGHT, BACKLIGHT_PWM_CHANNEL, duty);
+}
+
+bool setLcdBacklightMode(LcdBacklightMode mode) {
+  if (mode == LcdBacklightMode::PWM) {
+    if (!lcdBacklightPwmAttached) {
+      if (!pwmAttachPin(Config::LCD_BACKLIGHT, BACKLIGHT_PWM_CHANNEL,
+                        lcdBacklightFrequency, Config::LCD_PWM_BITS)) {
+        Serial.println("[lcd] Backlight PWM attachment failed.");
+        return false;
+      }
+      lcdBacklightPwmAttached = true;
+    }
+
+    lcdBacklightMode = LcdBacklightMode::PWM;
+    applyLcdBacklight();
+    return true;
+  }
+
+  // Stop LEDC before using GPIO 5 as a normal digital output.
+  if (lcdBacklightPwmAttached) {
+    pwmDetachPin(Config::LCD_BACKLIGHT, BACKLIGHT_PWM_CHANNEL);
+    lcdBacklightPwmAttached = false;
+  }
+
+  pinMode(Config::LCD_BACKLIGHT, OUTPUT);
+  // The LCD backlight circuit is active LOW: LOW = ON, HIGH = OFF.
+  digitalWrite(Config::LCD_BACKLIGHT, mode == LcdBacklightMode::ON ? LOW : HIGH);
+  lcdBacklightMode = mode;
+  return true;
 }
 
 bool parsePercentValue(const String &value, long &percent) {
@@ -3037,42 +3069,63 @@ void processUartCommand(String command) {
       Serial.println("[lcd] Test text displayed (16 columns per row).");
     }
   } else if (lower == "backlight") {
-    Serial.printf("[lcd] Backlight: %s, %u%% at %lu Hz.\n",
-                  lcdBacklightEnabled ? "ON" : "OFF", lcdBacklightPercent,
-                  static_cast<unsigned long>(lcdBacklightFrequency));
+    if (lcdBacklightMode == LcdBacklightMode::PWM) {
+      Serial.printf("[lcd] Backlight: PWM, %u%% at %lu Hz.\n", lcdBacklightPercent,
+                    static_cast<unsigned long>(lcdBacklightFrequency));
+    } else if (lcdBacklightMode == LcdBacklightMode::ON) {
+      Serial.println("[lcd] Backlight: ON (GPIO LOW, PWM detached).");
+    } else {
+      Serial.println("[lcd] Backlight: OFF (GPIO HIGH, PWM detached).");
+    }
   } else if (lower.startsWith("backlight hz ")) {
     long frequency = lower.substring(13).toInt();
     if (frequency < 500 || frequency > 30000) {
       Serial.println("Backlight frequency must be 500..30000 Hz.");
     } else {
-      uint32_t actual = pwmChangeFrequencyCompat(Config::LCD_BACKLIGHT, BACKLIGHT_PWM_CHANNEL,
-          static_cast<uint32_t>(frequency), Config::LCD_PWM_BITS);
-      if (actual == 0) Serial.println("[lcd] Backlight PWM frequency change failed.");
-      else {
-        lcdBacklightFrequency = actual;
-        applyLcdBacklight();
-        Serial.printf("[lcd] Backlight PWM: %lu Hz.\n", static_cast<unsigned long>(actual));
+      const uint32_t previousFrequency = lcdBacklightFrequency;
+      const bool pwmWasActive = lcdBacklightMode == LcdBacklightMode::PWM;
+      if (pwmWasActive && lcdBacklightPwmAttached) {
+        pwmDetachPin(Config::LCD_BACKLIGHT, BACKLIGHT_PWM_CHANNEL);
+        lcdBacklightPwmAttached = false;
+      }
+
+      lcdBacklightFrequency = static_cast<uint32_t>(frequency);
+      if (pwmWasActive && !setLcdBacklightMode(LcdBacklightMode::PWM)) {
+        lcdBacklightFrequency = previousFrequency;
+        setLcdBacklightMode(LcdBacklightMode::PWM);
+        Serial.println("[lcd] Backlight frequency change failed; previous frequency restored.");
+      } else if (pwmWasActive) {
+        Serial.printf("[lcd] Backlight PWM: %lu Hz.\n",
+                      static_cast<unsigned long>(lcdBacklightFrequency));
+      } else {
+        Serial.printf("[lcd] Backlight PWM frequency saved: %lu Hz (select 'backlight pwm' to activate).\n",
+                      static_cast<unsigned long>(lcdBacklightFrequency));
       }
     }
   } else if (lower.startsWith("backlight ")) {
     String value = lower.substring(10);
     if (value == "on") {
-      lcdBacklightEnabled = true;
-      applyLcdBacklight();
-      Serial.println("[lcd] Backlight ON.");
+      if (setLcdBacklightMode(LcdBacklightMode::ON)) {
+        Serial.println("[lcd] Backlight ON (GPIO LOW; PWM detached).");
+      }
     } else if (value == "off") {
-      lcdBacklightEnabled = false;
-      applyLcdBacklight();
-      Serial.println("[lcd] Backlight OFF.");
+      if (setLcdBacklightMode(LcdBacklightMode::OFF)) {
+        Serial.println("[lcd] Backlight OFF (GPIO HIGH; PWM detached).");
+      }
+    } else if (value == "pwm") {
+      if (setLcdBacklightMode(LcdBacklightMode::PWM)) {
+        Serial.printf("[lcd] Backlight PWM: %u%% at %lu Hz.\n", lcdBacklightPercent,
+                      static_cast<unsigned long>(lcdBacklightFrequency));
+      }
     } else {
       long percent = 0;
       if (!parsePercentValue(value, percent)) {
-        Serial.println("Usage: backlight <0..100|on|off>");
+        Serial.println("Usage: backlight <pwm|on|off|0..100>");
       } else {
         lcdBacklightPercent = static_cast<uint8_t>(percent);
-        lcdBacklightEnabled = true;
-        applyLcdBacklight();
-        Serial.printf("[lcd] Backlight: %u%%\n", lcdBacklightPercent);
+        if (setLcdBacklightMode(LcdBacklightMode::PWM)) {
+          Serial.printf("[lcd] Backlight PWM: %u%%\n", lcdBacklightPercent);
+        }
       }
     }
   } else if (lower.startsWith("pwm ")) {
@@ -3688,11 +3741,9 @@ void setupHardware() {
   const uint32_t maxDuty = (1UL << Config::LCD_PWM_BITS) - 1;
   pwmWriteDuty(Config::LCD_CONTRAST, LCD_PWM_CHANNEL,
                (Config::LCD_CONTRAST_PERCENT * maxDuty) / 100);
-  if (!pwmAttachPin(Config::LCD_BACKLIGHT, BACKLIGHT_PWM_CHANNEL,
-                    Config::LCD_BACKLIGHT_PWM_HZ, Config::LCD_PWM_BITS)) {
+  if (!setLcdBacklightMode(LcdBacklightMode::PWM)) {
     Serial.println("[display] Backlight PWM initialization failed.");
   }
-  applyLcdBacklight();
   lcd.clear();
   showMessage("DAILY PLAN / STARTING...");
 }
