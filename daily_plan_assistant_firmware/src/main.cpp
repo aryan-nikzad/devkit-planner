@@ -2755,7 +2755,7 @@ void printUartHelp() {
   Serial.println("\n=== DAILY PLAN DEBUG CONSOLE ===");
   Serial.println("help                         Show this command list");
   Serial.println("status                       State, location, progress and memory");
-  Serial.println("buttons                      Explain C and D button meanings");
+  Serial.println("buttons                      Explain C/D and diagnostic-only button 3");
   Serial.println("clock                        Show local clock and simulation mode");
   Serial.println("wifi | wifi status           Show Wi-Fi radio, link and shutdown policy");
   Serial.println("wifi on | wifi off           Connect or power down Wi-Fi now");
@@ -3033,9 +3033,10 @@ void processUartCommand(String command) {
   } else if (lower == "wifi shutdown off") {
     setWifiAutoShutdown(false);
   } else if (lower == "buttons") {
-    Serial.println("D = YES, DONE, CONTINUE or CONFIRM.");
-    Serial.println("C = NO or the alternative answer.");
-    Serial.println("Food uses the same rule: D = I HAVE FOOD; C = I MUST COOK.");
+    Serial.println("D = YES, DONE, CONTINUE or CONFIRM (GPIO 13).");
+    Serial.println("C = NO or the alternative answer (GPIO 12).");
+    Serial.println("Button 3 is GPIO 14 and is diagnostic-only.");
+    Serial.println("Food: D = I HAVE FOOD; C = I MUST COOK.");
   } else if (lower == "status" || lower == "test") {
     printDebugStatus();
   } else if (lower == "clock") {
@@ -4302,7 +4303,8 @@ void setup() {
   }
 
   Serial.println("\nDaily Plan Assistant V4 firmware initialized.");
-  Serial.printf("Buttons: C=GPIO %u, D=GPIO %u\n", Config::BUTTON_C, Config::BUTTON_D);
+  Serial.printf("Buttons: C=GPIO %u, D=GPIO %u, 3=GPIO %u (diagnostic-only)\n",
+                Config::BUTTON_C, Config::BUTTON_D, Config::BUTTON_3);
   Serial.printf("Wake relays: GPIO %u + GPIO %u (active LOW, parallel control)\n",
                 Config::RELAY_LEFT, Config::RELAY_RIGHT);
   Serial.printf("Audio tone output: GPIO %u\n", Config::SPEAKER);
