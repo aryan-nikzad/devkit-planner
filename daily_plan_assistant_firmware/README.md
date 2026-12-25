@@ -10,13 +10,15 @@ Firmware for the V4 Daily Plan Assistant on an ESP32-S3-WROOM-1-N16R8 board.
 | LCD D4–D7 | 16 / 15 / 7 / 6 | 4-bit interface |
 | LCD backlight | 5 | Default direct ON (GPIO HIGH, PWM detached); OFF = GPIO LOW; optional PWM mode at 5 kHz / 10-bit |
 | LCD contrast | 4 | 36 kHz PWM, 10-bit, default 40% |
-| Button C | 9 | `INPUT_PULLUP`, pressed = LOW |
-| Button D | 10 | `INPUT_PULLUP`, pressed = LOW |
+| Button C | 12 | `INPUT_PULLUP`, pressed = LOW |
+| Button D | 13 | `INPUT_PULLUP`, pressed = LOW |
 | Audio / amplifier AUX | 1 | PWM tone output; amplifier input only |
 | Wake relay left | 2 | Active LOW |
 | Wake relay right | 42 | Active LOW; driven at the same time as left |
 
 Both wake relays are a redundant pair and are always switched together by the application. Do not wire one relay to a different function.
+
+GPIO 14 is currently unused: the firmware presently implements two buttons (C and D), not a third button input.
 
 ### Amplifier startup-noise prevention
 
