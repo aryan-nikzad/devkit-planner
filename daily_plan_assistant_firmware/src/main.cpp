@@ -3370,12 +3370,19 @@ void processUartCommand(String command) {
       if (frequency < 100 || frequency > 5000 || duration < 50 || duration > 10000 || !validVolume) {
         Serial.println("Usage: beep [100..5000 Hz] [50..10000 ms] [0..100 volume]");
       } else {
-        if (parsed >= 3) speakerVolumePercent = static_cast<uint8_t>(volume);
+        if (parsed >= 3) {
+          if (audioSafeguardEnabled && volume > Config::AUDIO_SAFEGUARD_MAX_PERCENT) {
+            Serial.printf("[audio] Safeguard limited requested test volume %d%% to %u%%.\n",
+                          volume, Config::AUDIO_SAFEGUARD_MAX_PERCENT);
+            volume = Config::AUDIO_SAFEGUARD_MAX_PERCENT;
+          }
+          speakerVolumePercent = static_cast<uint8_t>(volume);
+        }
         speakerTone(static_cast<uint16_t>(frequency));
         debugToneActive = true;
         debugToneStopMillis = millis() + static_cast<uint32_t>(duration);
-        Serial.printf("[audio] %d Hz for %d ms at %u%% volume.\n",
-                      frequency, duration, speakerVolumePercent);
+        Serial.printf("[audio] %d Hz for %d ms at %u%% effective volume.\n",
+                      frequency, duration, effectiveAudioVolumePercent());
       }
     }
   } else if (lower.startsWith("relay pulse")) {
