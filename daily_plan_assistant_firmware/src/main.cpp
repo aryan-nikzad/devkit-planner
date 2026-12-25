@@ -3991,7 +3991,7 @@ void loop() {
   if (state == State::SLEEP_SCREEN || state == State::START_PROMPT || state == State::RESUME_PROMPT) {
     if (!wakeAlarmActive && !debugRelayPulseActive) {
       wakeLight(false);
-      if (!debugToneActive) speakerStop();
+      if (!debugToneActive && !debugDididiActive) speakerStop();
     }
   }
 
