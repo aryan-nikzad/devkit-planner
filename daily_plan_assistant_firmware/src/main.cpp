@@ -4253,8 +4253,8 @@ void restoreSavedClock() {
 }
 
 Button waitForBootRetryChoice(const char *topic, const char *lcdTitle) {
-  setLcdRows(lcdTitle, "D=Retry C=Skip");
-  Serial.printf("\n[boot] %s failed. Press D to retry or C to skip.\n", topic);
+  setLcdRows(lcdTitle, "Y=Retry Z=Skip");
+  Serial.printf("\n[boot] %s failed. Press Y to retry or Z to skip.\n", topic);
   for (;;) {
     if (isButtonPressed(Config::BUTTON_C)) {
       delay(Config::BUTTON_DEBOUNCE_MS);
@@ -4542,9 +4542,9 @@ DiagnosticKey diagnosticKeyFromMask(uint8_t mask) {
 
 const char *diagnosticKeyLabel(DiagnosticKey key) {
   switch (key) {
-    case DiagnosticKey::C: return "C";
-    case DiagnosticKey::D: return "D";
-    case DiagnosticKey::E: return "E";
+    case DiagnosticKey::C: return "Z";
+    case DiagnosticKey::D: return "Y";
+    case DiagnosticKey::E: return "Ctrl";
     default: return "NONE";
   }
 }
@@ -4708,9 +4708,9 @@ void runStartupSystemTest() {
   Serial.println("[test] Starting comprehensive hardware diagnostic.");
 
   // 1. Verify all three TTP223 touch inputs by their actual GPIO.
-  runPhysicalButtonDiagnostic(results, DiagnosticKey::C, "C", Config::BUTTON_C);
-  runPhysicalButtonDiagnostic(results, DiagnosticKey::D, "D", Config::BUTTON_D);
-  runPhysicalButtonDiagnostic(results, DiagnosticKey::E, "E", Config::BUTTON_E);
+  runPhysicalButtonDiagnostic(results, DiagnosticKey::D, "Y", Config::BUTTON_Y);
+  runPhysicalButtonDiagnostic(results, DiagnosticKey::C, "Z", Config::BUTTON_Z);
+  runPhysicalButtonDiagnostic(results, DiagnosticKey::E, "Ctrl", Config::BUTTON_CTRL);
 
   // 2. LCD character and row-position test. Each row is exactly 16 characters.
   setLcdRows("0123456789ABCDEF", "abcdefghijklmnop");
