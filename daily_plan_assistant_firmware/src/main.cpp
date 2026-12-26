@@ -439,6 +439,8 @@ bool setLcdBacklightMode(LcdBacklightMode mode);
 constexpr uint32_t LCD_IDLE_TIMEOUT_MS = 15000;
 uint32_t lastUserActivityMs = 0;
 bool lcdIdleOff = false;
+uint8_t lcdWakeTapCount = 0;
+uint32_t lcdWakeFirstTapMs = 0;
 
 // Button input and gesture state. TTP223 outputs are active HIGH.
 struct ButtonInput {
@@ -1480,6 +1482,22 @@ InputAction readInputAction() {
   const ButtonEdge zEdge = updateButtonInput(buttonC, now);
   const ButtonEdge yEdge = updateButtonInput(buttonD, now);
   const ButtonEdge ctrlEdge = updateButtonInput(buttonE, now);
+
+  // A dark idle display requires two taps: the first wakes the backlight and
+  // the second is delivered to the application as a normal button action.
+  if (lcdIdleOff && (zEdge == ButtonEdge::RELEASED ||
+                     yEdge == ButtonEdge::RELEASED ||
+                     ctrlEdge == ButtonEdge::RELEASED)) {
+    if (lcdWakeTapCount == 0 || static_cast<uint32_t>(now - lcdWakeFirstTapMs) > 1200) {
+      lcdWakeTapCount = 1;
+      lcdWakeFirstTapMs = now;
+      return InputAction::NONE;
+    }
+    lcdWakeTapCount = 0;
+    setLcdBacklightMode(LcdBacklightMode::ON);
+    lcdIdleOff = false;
+    lastUserActivityMs = now;
+  }
 
   // E long press is deliberately checked while the button is still held. A
   // release after this event never creates a second action.
