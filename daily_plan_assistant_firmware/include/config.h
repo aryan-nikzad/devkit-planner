@@ -33,6 +33,7 @@ constexpr uint16_t BUTTON_CHORD_WINDOW_MS = 180;
 constexpr uint16_t BUTTON_TAP_MAX_MS = 650;
 constexpr uint16_t REDO_CHORD_HOLD_MS = 2000;
 constexpr uint16_t FLASHLIGHT_HOLD_MS = 5000;
+constexpr uint16_t NO_SLEEP_CHORD_HOLD_MS = 3000; // Z+Y+Ctrl must all be held this long.
 constexpr uint32_t FLASHLIGHT_AUTO_OFF_MS = 10UL * 60UL * 1000UL;
 constexpr uint8_t HISTORY_CAPACITY = 24;
 

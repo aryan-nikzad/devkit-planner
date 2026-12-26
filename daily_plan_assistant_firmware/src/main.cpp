@@ -443,8 +443,13 @@ uint8_t lcdWakePatternIndex = 0;
 bool lcdPeekActive = false;
 uint32_t lcdPeekStartMs = 0;
 bool noSleepMode = false; // Z+Y+Ctrl chord: screen never auto-dims.
-bool threeChordLatched = false;
-uint32_t threeChordFirstPressMs = 0;
+uint32_t noSleepHoldSinceMs = 0;
+bool suppressZRelease = false;
+bool suppressYRelease = false;
+bool suppressCtrlRelease = false;
+uint32_t noSleepNoticeUntilMs = 0;
+String noSleepNoticeLines[2];
+void serviceNoSleepNotice();
 void beginLcdPeek();
 bool isAlarmState();
 String normalizeButtonLabels(String text);
@@ -752,6 +757,31 @@ void serviceBacklightIdle() {
     lcdIdleOff = true;
     lcdPeekActive = false;
   }
+}
+
+constexpr uint16_t NO_SLEEP_NOTICE_MS = 4000;
+
+void showNoSleepNotice(const String &first, const String &second) {
+  // Snapshot the live screen, flash the notice, and restore once it expires.
+  if (noSleepNoticeUntilMs == 0) {
+    noSleepNoticeLines[0] = lcdLines[0];
+    noSleepNoticeLines[1] = lcdLines[1];
+  }
+  lcdLines[0] = first;
+  lcdLines[1] = second;
+  noSleepNoticeUntilMs = millis() + NO_SLEEP_NOTICE_MS;
+  displayDirty = true;
+  renderLcd();
+}
+
+void serviceNoSleepNotice() {
+  if (noSleepNoticeUntilMs == 0) return;
+  if (static_cast<uint32_t>(millis()) < noSleepNoticeUntilMs) return;
+  noSleepNoticeUntilMs = 0;
+  lcdLines[0] = noSleepNoticeLines[0];
+  lcdLines[1] = noSleepNoticeLines[1];
+  displayDirty = true;
+  renderLcd();
 }
 
 String normalizeButtonLabels(String text) {
@@ -1553,22 +1583,18 @@ InputAction readInputAction() {
   const ButtonEdge yEdge = updateButtonInput(buttonD, now);
   const ButtonEdge ctrlEdge = updateButtonInput(buttonE, now);
 
-  // All three buttons held together toggles no-sleep mode. The chord is latched
-  // until every button is released again, so one hold can never fire twice.
+  // Holding Z+Y+Ctrl together for at least three seconds toggles no-sleep mode.
+  // A normal (shorter) hold can never fire it, so Ctrl+Z / Ctrl+Y undo/redo
+  // chords stay untouched; the releases of the firing press are swallowed so
+  // they cannot leak into history actions either.
   const bool allThreePressed = buttonC.stablePressed && buttonD.stablePressed && buttonE.stablePressed;
-  const bool allThreeRawPressed = buttonC.lastRawPressed && buttonD.lastRawPressed && buttonE.lastRawPressed;
   if (allThreePressed) {
-    if (threeChordFirstPressMs == 0) threeChordFirstPressMs = now;
-  } else if (!buttonC.stablePressed && !buttonD.stablePressed && !buttonE.stablePressed &&
-             !allThreeRawPressed) {
-    threeChordFirstPressMs = 0;
-    threeChordLatched = false;
-  } else if (threeChordFirstPressMs != 0 &&
-             static_cast<uint32_t>(now - threeChordFirstPressMs) <= Config::BUTTON_CHORD_WINDOW_MS) {
-    // The third button has not stabilized yet within the chord window: keep
-    // evaluating on the raw levels so a fast simultaneous press still counts.
-    if (allThreeRawPressed && !threeChordLatched) {
-      threeChordLatched = true;
+    if (noSleepHoldSinceMs == 0) noSleepHoldSinceMs = now;
+    if (!suppressZRelease && !suppressYRelease && !suppressCtrlRelease &&
+        static_cast<uint32_t>(now - noSleepHoldSinceMs) >= Config::NO_SLEEP_CHORD_HOLD_MS) {
+      suppressZRelease = zEdge != ButtonEdge::RELEASED;
+      suppressYRelease = yEdge != ButtonEdge::RELEASED;
+      suppressCtrlRelease = ctrlEdge != ButtonEdge::RELEASED;
       noSleepMode = !noSleepMode;
       lastUserActivityMs = now;
       if (noSleepMode) {
@@ -1578,13 +1604,22 @@ InputAction readInputAction() {
           lcdPeekActive = false;
           lcdWakePatternIndex = 0;
         }
-        Serial.println("[lcd] No-sleep mode ON (all-three-button chord): backlight stays on.");
+        Serial.println("[lcd] No-sleep mode ON (3-second Z+Y+Ctrl hold): backlight stays on.");
+        showNoSleepNotice("NO-SLEEP ON", "SCREEN STAYS ON");
       } else {
-        Serial.println("[lcd] No-sleep mode OFF (all-three-button chord): idle dim timeout restored.");
+        Serial.println("[lcd] No-sleep mode OFF (3-second Z+Y+Ctrl hold): idle dim timeout restored.");
+        showNoSleepNotice("NO-SLEEP OFF", "IDLE DIM RESUMED");
       }
     }
   } else {
-    threeChordFirstPressMs = 0;
+    noSleepHoldSinceMs = 0;
+    // Once every chord finger is off the pads, later releases are intentional
+    // single gestures again.
+    if (!buttonC.stablePressed && !buttonD.stablePressed && !buttonE.stablePressed) {
+      suppressZRelease = false;
+      suppressYRelease = false;
+      suppressCtrlRelease = false;
+    }
   }
 
   if (lcdIdleOff) {
@@ -1593,11 +1628,12 @@ InputAction readInputAction() {
     // Any press that does not complete that wake pattern only produces a
     // short dim flash so the user can glance at the screen without unlocking.
     const uint8_t expected[] = {2, 0, 1, 2, 0, 1}; // Ctrl, Z, Y, Ctrl, Z, Y.
-    const bool released = zEdge == ButtonEdge::RELEASED || yEdge == ButtonEdge::RELEASED ||
-                          ctrlEdge == ButtonEdge::RELEASED;
+    const bool released = (zEdge == ButtonEdge::RELEASED && !suppressZRelease) ||
+                          (yEdge == ButtonEdge::RELEASED && !suppressYRelease) ||
+                          (ctrlEdge == ButtonEdge::RELEASED && !suppressCtrlRelease);
     if (released) {
-      const uint8_t actual = ctrlEdge == ButtonEdge::RELEASED ? 2 :
-                             zEdge == ButtonEdge::RELEASED ? 0 : 1;
+      const uint8_t actual = (ctrlEdge == ButtonEdge::RELEASED && !suppressCtrlRelease) ? 2 :
+                             (zEdge == ButtonEdge::RELEASED && !suppressZRelease) ? 0 : 1;
       bool woke = false;
       if (actual == expected[lcdWakePatternIndex]) {
         ++lcdWakePatternIndex;
@@ -1634,10 +1670,10 @@ InputAction readInputAction() {
   }
 
   const bool ctrlPressed = buttonE.stablePressed;
-  if (ctrlPressed && zEdge == ButtonEdge::RELEASED) return InputAction::UNDO_REQUEST;
-  if (ctrlPressed && yEdge == ButtonEdge::RELEASED) return InputAction::REDO_REQUEST;
-  if (!ctrlPressed && zEdge == ButtonEdge::RELEASED) return InputAction::C;
-  if (!ctrlPressed && yEdge == ButtonEdge::RELEASED) return InputAction::D;
+  if (ctrlPressed && zEdge == ButtonEdge::RELEASED && !suppressZRelease) return InputAction::UNDO_REQUEST;
+  if (ctrlPressed && yEdge == ButtonEdge::RELEASED && !suppressYRelease) return InputAction::REDO_REQUEST;
+  if (!ctrlPressed && zEdge == ButtonEdge::RELEASED && !suppressZRelease) return InputAction::C;
+  if (!ctrlPressed && yEdge == ButtonEdge::RELEASED && !suppressYRelease) return InputAction::D;
   (void)ctrlEdge;
 
   return InputAction::NONE;
@@ -3358,6 +3394,7 @@ void printUartHelp() {
   Serial.println("contrast hz <1000-40000>     Set contrast PWM frequency");
   Serial.println("backlight <pwm|on|off|0-100> Set backlight mode / PWM brightness");
   Serial.println("backlight hz <500-40000>     Set backlight PWM frequency");
+  Serial.println("                               (hold Z+Y+Ctrl 3s to toggle no-sleep mode)");
   Serial.println("night guard [on|off]         Persistently cap ALL audio output at 1% (default ON)");
   Serial.println("night guard on|off           Persistently cap audio at 1% (default ON)");
   Serial.println("volume <0-100>               Set speaker/AUX signal amplitude");
@@ -5036,6 +5073,7 @@ void loop() {
   updateTimerAndClock();
   updateFlashlight();
   serviceBacklightIdle();
+  serviceNoSleepNotice();
   refreshDisplayIfNeeded();
 
   // Work-over message: remain visible briefly before going to gym/library.
