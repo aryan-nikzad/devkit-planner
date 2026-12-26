@@ -436,7 +436,7 @@ LcdBacklightMode lcdBacklightMode = LcdBacklightMode::ON;
 bool lcdBacklightPwmAttached = false;
 uint32_t lcdBacklightFrequency = Config::LCD_BACKLIGHT_PWM_HZ;
 
-// Button input and gesture state. Physical buttons are active LOW.
+// Button input and gesture state. TTP223 outputs are active HIGH.
 struct ButtonInput {
   uint8_t pin;
   bool stablePressed;
@@ -1427,8 +1427,12 @@ void saveClockFallback() {
 // -----------------------------------------------------------------------------
 enum class ButtonEdge : uint8_t { NONE, PRESSED, RELEASED };
 
+bool isButtonPressed(uint8_t pin) {
+  return digitalRead(pin) == Config::BUTTON_ACTIVE_LEVEL;
+}
+
 ButtonEdge updateButtonInput(ButtonInput &button, uint32_t now) {
-  const bool rawPressed = digitalRead(button.pin) == LOW;
+  const bool rawPressed = isButtonPressed(button.pin);
   if (rawPressed != button.lastRawPressed) {
     button.lastRawPressed = rawPressed;
     button.lastChangeMs = now;
@@ -4205,18 +4209,18 @@ Button waitForBootRetryChoice(const char *topic, const char *lcdTitle) {
   setLcdRows(lcdTitle, "D=Retry C=Skip");
   Serial.printf("\n[boot] %s failed. Press D to retry or C to skip.\n", topic);
   for (;;) {
-    if (digitalRead(Config::BUTTON_C) == LOW) {
+    if (isButtonPressed(Config::BUTTON_C)) {
       delay(Config::BUTTON_DEBOUNCE_MS);
-      if (digitalRead(Config::BUTTON_C) == LOW) {
-        while (digitalRead(Config::BUTTON_C) == LOW) delay(5);
+      if (isButtonPressed(Config::BUTTON_C)) {
+        while (isButtonPressed(Config::BUTTON_C)) delay(5);
         Serial.println("[boot] C pressed: skip.");
         return Button::C;
       }
     }
-    if (digitalRead(Config::BUTTON_D) == LOW) {
+    if (isButtonPressed(Config::BUTTON_D)) {
       delay(Config::BUTTON_DEBOUNCE_MS);
-      if (digitalRead(Config::BUTTON_D) == LOW) {
-        while (digitalRead(Config::BUTTON_D) == LOW) delay(5);
+      if (isButtonPressed(Config::BUTTON_D)) {
+        while (isButtonPressed(Config::BUTTON_D)) delay(5);
         Serial.println("[boot] D pressed: retry.");
         return Button::D;
       }
@@ -4360,9 +4364,9 @@ void setupHardware() {
   pinMode(Config::RELAY_RIGHT, OUTPUT);
   wakeLight(false);
 
-  pinMode(Config::BUTTON_C, INPUT_PULLUP);
-  pinMode(Config::BUTTON_D, INPUT_PULLUP);
-  pinMode(Config::BUTTON_E, INPUT_PULLUP);
+  pinMode(Config::BUTTON_C, INPUT);
+  pinMode(Config::BUTTON_D, INPUT);
+  pinMode(Config::BUTTON_E, INPUT);
 
   lcd.begin(16, 2);
   if (!pwmAttachPin(Config::LCD_CONTRAST, LCD_PWM_CHANNEL, Config::LCD_PWM_HZ, Config::LCD_PWM_BITS)) {
@@ -4395,9 +4399,9 @@ struct DiagnosticResults {
 
 uint8_t diagnosticPressedMask() {
   uint8_t mask = 0;
-  if (digitalRead(Config::BUTTON_C) == LOW) mask |= 0x01;
-  if (digitalRead(Config::BUTTON_D) == LOW) mask |= 0x02;
-  if (digitalRead(Config::BUTTON_E) == LOW) mask |= 0x04;
+  if (isButtonPressed(Config::BUTTON_C)) mask |= 0x01;
+  if (isButtonPressed(Config::BUTTON_D)) mask |= 0x02;
+  if (isButtonPressed(Config::BUTTON_E)) mask |= 0x04;
   return mask;
 }
 
@@ -4506,7 +4510,7 @@ void runPhysicalButtonDiagnostic(DiagnosticResults &results,
   const uint32_t timeoutMs = 15000;
   const uint32_t started = millis();
   const String prompt = String("PRESS BUTTON ") + label;
-  Serial.printf("[test] Press physical button %s on GPIO %u within 15 seconds.\n",
+  Serial.printf("[test] Touch button %s on GPIO %u within 15 seconds.\n",
                 label, pin);
 
   while (static_cast<uint32_t>(millis() - started) < timeoutMs) {
@@ -4534,14 +4538,14 @@ void runPhysicalButtonDiagnostic(DiagnosticResults &results,
 
   const String resultLabel = String("Button ") + label;
   recordDiagnostic(results, false, resultLabel.c_str());
-  setLcdRows("BUTTON NOT SEEN", "CHECK GPIO/GND");
+  setLcdRows("TOUCH NOT SEEN", "CHECK MODULE/OUT");
   delay(900);
 }
 
 void recordManualDiagnostic(DiagnosticResults &results, const char *label) {
   waitForDiagnosticButtonsReleased();
   setLcdRows(label, "D=PASS C=FAIL E=SKIP");
-  Serial.printf("[test] %s: press D=pass, C=fail, E=skip (30 s).\n", label);
+  Serial.printf("[test] %s: touch D=pass, C=fail, E=skip (30 s).\n", label);
 
   const DiagnosticKey choice = waitForDiagnosticKey(30000);
   if (choice == DiagnosticKey::D) {
@@ -4562,7 +4566,7 @@ void runStartupSystemTest() {
 
   waitForDiagnosticButtonsReleased();
   setLcdRows("RUN SELF TEST?", "D=RUN C=SKIP");
-  Serial.println("\n[test] Startup self-test is ready. Press D to run or C to skip.");
+  Serial.println("\n[test] Startup self-test is ready. Touch D to run or C to skip.");
   Serial.println("[test] This prompt appears before Wi-Fi/NTP setup.");
 
   DiagnosticKey choice = DiagnosticKey::NONE;
@@ -4581,7 +4585,7 @@ void runStartupSystemTest() {
 
   Serial.println("[test] Starting comprehensive hardware diagnostic.");
 
-  // 1. Verify all three physical button inputs by their actual GPIO.
+  // 1. Verify all three TTP223 touch inputs by their actual GPIO.
   runPhysicalButtonDiagnostic(results, DiagnosticKey::C, "C", Config::BUTTON_C);
   runPhysicalButtonDiagnostic(results, DiagnosticKey::D, "D", Config::BUTTON_D);
   runPhysicalButtonDiagnostic(results, DiagnosticKey::E, "E", Config::BUTTON_E);
@@ -4791,7 +4795,7 @@ void setup() {
   }
 
   Serial.println("\nDaily Plan Assistant V4 firmware initialized.");
-  Serial.printf("Buttons: C=GPIO %u, D=GPIO %u, E=GPIO %u (undo/flashlight + self-test)\n",
+  Serial.printf("Touch buttons: C=GPIO %u, D=GPIO %u, E=GPIO %u (undo/flashlight + self-test)\n",
                 Config::BUTTON_C, Config::BUTTON_D, Config::BUTTON_E);
   Serial.printf("Wake relays: GPIO %u + GPIO %u (active LOW, parallel control)\n",
                 Config::RELAY_LEFT, Config::RELAY_RIGHT);

@@ -109,18 +109,18 @@ For Flow B or C, set the simulated clock to `16:25:00` or `19:00:00`, run `test 
 
 ### Hardware diagnostics
 
-At every boot, immediately after hardware/preferences initialization and before Wi-Fi/NTP setup, the LCD asks whether to run the hardware diagnostic. Press D to run or C to skip. The question waits for all buttons to be released, then requires a fresh press so a button held during reset cannot silently select an option.
+At every boot, immediately after hardware/preferences initialization and before Wi-Fi/NTP setup, the LCD asks whether to run the hardware diagnostic. Touch D to run or C to skip. The question waits for all touch buttons to be released, then requires a fresh touch so a button held during reset cannot silently select an option.
 
 The comprehensive diagnostic checks:
 
-1. Physical button C on GPIO 12, button D on GPIO 13, and button E on GPIO 14. Each input must be pressed separately and released; simultaneous inputs are rejected and each check has a 15-second timeout.
+1. TTP223 touch button C on GPIO 12, D on GPIO 13, and E on GPIO 14. Each input must be touched separately and released; simultaneous inputs are rejected and each check has a 15-second timeout. TTP223 OUT is LOW at rest and HIGH while touched, so power each module from 3.3 V and connect its OUT and GND to the ESP32-S3.
 2. LCD text across both rows, including digits, lowercase, uppercase, punctuation, and the final character position.
 3. LCD contrast PWM at 15%, 30%, 45%, 60%, 75%, 90%, and 100%, then restores the configured 60%.
 4. Backlight direct ON/OFF and PWM levels of 15%, 40%, 70%, and 100%, then restores direct ON.
 5. The configured DIDIDI audio pattern at the configured frequency and guarded volume.
 6. Left relay (three 250 ms flashes), a 500 ms gap, right relay (three 250 ms flashes), then both relays together (two flashes). The relay phase has its own confirmation prompt because it energizes connected loads.
 
-For visual and audible checks, press D to mark the result good, C to mark it failed, or E (GPIO 14) to skip that manual confirmation. A lack of confirmation is recorded as a failure. The final LCD/UART summary reports passed, failed, and skipped checks. The diagnostic restores normal contrast, backlight, speaker, and relay states before handing control to the daily planner.
+For visual and audible checks, touch D to mark the result good, C to mark it failed, or E (GPIO 14) to skip that manual confirmation. A lack of confirmation is recorded as a failure. The final LCD/UART summary reports passed, failed, and skipped checks. The diagnostic restores normal contrast, backlight, speaker, and relay states before handing control to the daily planner.
 
 The hardware has no feedback sensors for LCD visibility, contrast quality, backlight output, speaker audibility, or relay contact movement. Those checks require visual/audible inspection and user confirmation; the firmware verifies GPIO input and output sequencing, not the physical result.
 
@@ -160,7 +160,7 @@ GPIO 1 provides a PWM tone output to the amplifier AUX/line input. The default f
 ## First-use checklist
 
 1. Verify the LCD text fits and the contrast is readable.
-2. Run the boot hardware diagnostic and press physical C (GPIO 12), D (GPIO 13), and button 3 (GPIO 14) when prompted.
+2. Run the boot hardware diagnostic and touch C (GPIO 12), D (GPIO 13), and E (GPIO 14) when prompted.
 3. Use `status` and `prayers` to inspect clock and CSV data.
 4. Use `beep 1000 250` to verify the amplifier path.
 5. Keep real relay loads disconnected during initial diagnostics. Use `relay pulse 300` to confirm both relays activate together.

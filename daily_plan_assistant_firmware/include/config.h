@@ -17,10 +17,11 @@ constexpr uint8_t LCD_CONTRAST_PERCENT = 60;
 constexpr uint32_t LCD_BACKLIGHT_PWM_HZ = 5000;
 constexpr uint8_t LCD_BACKLIGHT_PERCENT = 100;
 
-// Buttons are wired GPIO -> button -> GND (active LOW).
+// TTP223 touch-module outputs are LOW at rest and HIGH while touched.
 constexpr uint8_t BUTTON_C = 12;  // Daily-plan alternative / NO.
 constexpr uint8_t BUTTON_D = 13;  // Daily-plan YES / DONE / CONTINUE.
 constexpr uint8_t BUTTON_E = 14;  // Extra control button; diagnostics plus undo/flashlight gestures.
+constexpr uint8_t BUTTON_ACTIVE_LEVEL = HIGH;
 constexpr uint8_t BUTTON_3 = BUTTON_E; // Backward-compatible name used by older diagnostics text.
 constexpr uint16_t BUTTON_DEBOUNCE_MS = 35;
 constexpr uint16_t BUTTON_CHORD_WINDOW_MS = 180;
