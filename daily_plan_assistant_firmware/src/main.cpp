@@ -743,6 +743,10 @@ String normalizeButtonLabels(String text) {
   text.replace(" C ", " Z ");
   text.replace("D when", "Y when");
   text.replace("C when", "Z when");
+  // Ctrl is displayed as C in compact diagnostic choices; do not let the
+  // legacy C-to-Z conversion turn `Z/C=SKIP` into the misleading `Z/Z=SKIP`.
+  text.replace("Z/Z=SKIP", "Z/C=SKIP");
+  text.replace("Z=FAIL Z=SKIP", "Z=FAIL C=SKIP");
   return text;
 }
 
