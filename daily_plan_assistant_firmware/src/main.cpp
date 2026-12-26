@@ -436,7 +436,6 @@ LcdBacklightMode lcdBacklightMode = LcdBacklightMode::ON;
 bool lcdBacklightPwmAttached = false;
 uint32_t lcdBacklightFrequency = Config::LCD_BACKLIGHT_PWM_HZ;
 bool setLcdBacklightMode(LcdBacklightMode mode);
-constexpr uint32_t LCD_IDLE_TIMEOUT_MS = 15000;
 uint32_t lastUserActivityMs = 0;
 bool lcdIdleOff = false;
 uint8_t lcdWakePatternIndex = 0;
@@ -447,9 +446,18 @@ uint32_t noSleepHoldSinceMs = 0;
 bool suppressZRelease = false;
 bool suppressYRelease = false;
 bool suppressCtrlRelease = false;
-uint32_t noSleepNoticeUntilMs = 0;
-String noSleepNoticeLines[2];
-void serviceNoSleepNotice();
+uint32_t lcdNoticeUntilMs = 0;
+String lcdNoticePrevLines[2];
+void showLcdNotice(const String &first, const String &second);
+void serviceLcdNotice();
+void renderLcdTimeoutPicker();
+void commitLcdTimeout();
+void enableLcdTimeoutPicker();
+uint32_t lcdIdleTimeoutMs = 15000; // Live idle timeout; boot picker may change it.
+constexpr uint16_t LCD_TIMEOUT_OPTIONS_S[] = {5, 15, 30, 45, 60, 120};
+constexpr size_t LCD_TIMEOUT_OPTION_COUNT = 6;
+size_t lcdTimeoutIndex = 1;
+bool lcdTimeoutPickerActive = false;
 void beginLcdPeek();
 bool isAlarmState();
 String normalizeButtonLabels(String text);
@@ -752,36 +760,70 @@ void serviceBacklightIdle() {
     }
     return;
   }
-  if (static_cast<uint32_t>(millis() - lastUserActivityMs) >= LCD_IDLE_TIMEOUT_MS) {
+  if (lcdTimeoutPickerActive) {
+    lastUserActivityMs = millis();
+    return;
+  }
+  if (static_cast<uint32_t>(millis() - lastUserActivityMs) >= lcdIdleTimeoutMs) {
     setLcdBacklightMode(LcdBacklightMode::OFF);
     lcdIdleOff = true;
     lcdPeekActive = false;
   }
 }
 
-constexpr uint16_t NO_SLEEP_NOTICE_MS = 4000;
+constexpr uint16_t LCD_NOTICE_MS = 4000;
 
-void showNoSleepNotice(const String &first, const String &second) {
+void showLcdNotice(const String &first, const String &second) {
   // Snapshot the live screen, flash the notice, and restore once it expires.
-  if (noSleepNoticeUntilMs == 0) {
-    noSleepNoticeLines[0] = lcdLines[0];
-    noSleepNoticeLines[1] = lcdLines[1];
+  if (lcdNoticeUntilMs == 0) {
+    lcdNoticePrevLines[0] = lcdLines[0];
+    lcdNoticePrevLines[1] = lcdLines[1];
   }
   lcdLines[0] = first;
   lcdLines[1] = second;
-  noSleepNoticeUntilMs = millis() + NO_SLEEP_NOTICE_MS;
+  lcdNoticeUntilMs = millis() + LCD_NOTICE_MS;
   displayDirty = true;
   renderLcd();
 }
 
-void serviceNoSleepNotice() {
-  if (noSleepNoticeUntilMs == 0) return;
-  if (static_cast<uint32_t>(millis()) < noSleepNoticeUntilMs) return;
-  noSleepNoticeUntilMs = 0;
-  lcdLines[0] = noSleepNoticeLines[0];
-  lcdLines[1] = noSleepNoticeLines[1];
+void serviceLcdNotice() {
+  if (lcdNoticeUntilMs == 0) return;
+  if (static_cast<uint32_t>(millis()) < lcdNoticeUntilMs) return;
+  lcdNoticeUntilMs = 0;
+  lcdLines[0] = lcdNoticePrevLines[0];
+  lcdLines[1] = lcdNoticePrevLines[1];
   displayDirty = true;
   renderLcd();
+}
+
+void renderLcdTimeoutPicker() {
+  showLcdNotice("SCREEN TIMEOUT",
+                String(LCD_TIMEOUT_OPTIONS_S[lcdTimeoutIndex]) + "S CTRL=TAB Y=OK");
+}
+
+void enableLcdTimeoutPicker() {
+  lcdTimeoutPickerActive = true;
+  if (lcdIdleOff) {
+    setLcdBacklightMode(LcdBacklightMode::ON);
+    lcdIdleOff = false;
+    lcdPeekActive = false;
+    lcdWakePatternIndex = 0;
+  }
+  lastUserActivityMs = millis();
+  renderLcdTimeoutPicker();
+}
+
+void commitLcdTimeout() {
+  lcdTimeoutPickerActive = false;
+  const uint16_t selected = LCD_TIMEOUT_OPTIONS_S[lcdTimeoutIndex];
+  lcdIdleTimeoutMs = static_cast<uint32_t>(selected) * 1000UL;
+  if (preferences.putUShort("lcd_idle_s", selected) != sizeof(uint16_t)) {
+    Serial.println("[lcd] ERROR: Could not save the screen timeout to NVS.");
+  } else {
+    Serial.printf("[lcd] Screen timeout saved: %u s.\n", selected);
+  }
+  showLcdNotice("TIMEOUT SAVED", String(selected) + " SECONDS");
+  lastUserActivityMs = millis();
 }
 
 String normalizeButtonLabels(String text) {
@@ -1588,6 +1630,7 @@ InputAction readInputAction() {
   // chords stay untouched; the releases of the firing press are swallowed so
   // they cannot leak into history actions either.
   const bool allThreePressed = buttonC.stablePressed && buttonD.stablePressed && buttonE.stablePressed;
+  if (lcdTimeoutPickerActive) return InputAction::NONE;
   if (allThreePressed) {
     if (noSleepHoldSinceMs == 0) noSleepHoldSinceMs = now;
     if (!suppressZRelease && !suppressYRelease && !suppressCtrlRelease &&
@@ -1605,10 +1648,10 @@ InputAction readInputAction() {
           lcdWakePatternIndex = 0;
         }
         Serial.println("[lcd] No-sleep mode ON (3-second Z+Y+Ctrl hold): backlight stays on.");
-        showNoSleepNotice("NO-SLEEP ON", "SCREEN STAYS ON");
+        showLcdNotice("NO-SLEEP ON", "SCREEN STAYS ON");
       } else {
         Serial.println("[lcd] No-sleep mode OFF (3-second Z+Y+Ctrl hold): idle dim timeout restored.");
-        showNoSleepNotice("NO-SLEEP OFF", "IDLE DIM RESUMED");
+        showLcdNotice("NO-SLEEP OFF", "IDLE DIM RESUMED");
       }
     }
   } else {
@@ -1622,15 +1665,34 @@ InputAction readInputAction() {
     }
   }
 
+  const bool anyRelease = (zEdge == ButtonEdge::RELEASED && !suppressZRelease) ||
+                          (yEdge == ButtonEdge::RELEASED && !suppressYRelease) ||
+                          (ctrlEdge == ButtonEdge::RELEASED && !suppressCtrlRelease);
+
+  // The boot-time screen-timeout picker owns the buttons until a value is
+  // chosen: Ctrl tabs through options, Y selects, Z keeps the current value.
+  if (lcdTimeoutPickerActive) {
+    if (zEdge == ButtonEdge::RELEASED && !suppressZRelease) {
+      lcdTimeoutIndex = (lcdTimeoutIndex + 1) % LCD_TIMEOUT_OPTION_COUNT;
+      renderLcdTimeoutPicker();
+      lastUserActivityMs = now;
+    } else if (yEdge == ButtonEdge::RELEASED && !suppressYRelease) {
+      commitLcdTimeout();
+    } else if (ctrlEdge == ButtonEdge::RELEASED && !suppressCtrlRelease) {
+      lcdTimeoutPickerActive = false;
+      lastUserActivityMs = now;
+      Serial.println("[lcd] Screen timeout picker skipped; saved value kept.");
+    }
+    return InputAction::NONE;
+  }
+
   if (lcdIdleOff) {
     // Dark-screen input is a lock, not a normal button mode. Consume every
     // release until the exact Ctrl,Z,Y,Ctrl,Z,Y wake pattern is completed.
     // Any press that does not complete that wake pattern only produces a
     // short dim flash so the user can glance at the screen without unlocking.
     const uint8_t expected[] = {2, 0, 1, 2, 0, 1}; // Ctrl, Z, Y, Ctrl, Z, Y.
-    const bool released = (zEdge == ButtonEdge::RELEASED && !suppressZRelease) ||
-                          (yEdge == ButtonEdge::RELEASED && !suppressYRelease) ||
-                          (ctrlEdge == ButtonEdge::RELEASED && !suppressCtrlRelease);
+    const bool released = anyRelease;
     if (released) {
       const uint8_t actual = (ctrlEdge == ButtonEdge::RELEASED && !suppressCtrlRelease) ? 2 :
                              (zEdge == ButtonEdge::RELEASED && !suppressZRelease) ? 0 : 1;
@@ -1652,8 +1714,12 @@ InputAction readInputAction() {
     }
 
     // Ctrl remains special while locked: a five-second hold still controls the
-    // torch, but its release is never forwarded to the daily-plan state machine.
-    if (buttonE.stablePressed && !buttonE.longGestureFired &&
+    // torch, but never while the other pads are also pressed (no-sleep chord)
+    // and never after that chord already fired. Its release is never forwarded
+    // to the daily-plan state machine.
+    const bool torchAllowed = !buttonC.stablePressed && !buttonD.stablePressed &&
+                              !suppressZRelease && !suppressYRelease;
+    if (torchAllowed && buttonE.stablePressed && !buttonE.longGestureFired &&
         static_cast<uint32_t>(now - buttonE.pressedSinceMs) >= Config::FLASHLIGHT_HOLD_MS) {
       buttonE.longGestureFired = true;
       return InputAction::FLASHLIGHT_TOGGLE;
@@ -1661,9 +1727,15 @@ InputAction readInputAction() {
     return InputAction::NONE;
   }
 
+  // A normal key press restarts the idle screen timeout.
+  if (anyRelease) lastUserActivityMs = now;
+
   // E long press is deliberately checked while the button is still held. A
-  // release after this event never creates a second action.
-  if (buttonE.stablePressed && !buttonE.longGestureFired &&
+  // release after this event never creates a second action. The torch never
+  // fires while the no-sleep three-button chord is active.
+  const bool torchAllowed = !buttonC.stablePressed && !buttonD.stablePressed &&
+                            !suppressZRelease && !suppressYRelease;
+  if (torchAllowed && buttonE.stablePressed && !buttonE.longGestureFired &&
       static_cast<uint32_t>(now - buttonE.pressedSinceMs) >= Config::FLASHLIGHT_HOLD_MS) {
     buttonE.longGestureFired = true;
     return InputAction::FLASHLIGHT_TOGGLE;
@@ -1682,6 +1754,12 @@ InputAction readInputAction() {
 void handleButton(Button button);
 
 void toggleFlashlight() {
+  // Guard at the effect site: Ctrl alone is the only way to reach the torch.
+  if (buttonC.stablePressed || buttonD.stablePressed ||
+      buttonC.lastRawPressed || buttonD.lastRawPressed) {
+    Serial.println("[flashlight] Blocked: another touch pad is held with Ctrl.");
+    return;
+  }
   if (wakeAlarmActive || historyStateIsRoutineAlarm(state)) {
     setLcdRows("ALARM CONTROLS", "LIGHTS BUSY");
     Serial.println("[flashlight] Ignored while an alarm owns the relays.");
@@ -5036,6 +5114,20 @@ void setup() {
     showMessage("TIME OR PRAYER CSV / NOT AVAILABLE - CHECK SETUP");
   }
 
+  // Boot-time screen timeout picker: Ctrl tabs options, Y selects, Z keeps.
+  {
+    const uint16_t savedTimeout = preferences.getUShort("lcd_idle_s", 15);
+    lcdTimeoutIndex = 1;
+    for (size_t i = 0; i < LCD_TIMEOUT_OPTION_COUNT; ++i) {
+      if (LCD_TIMEOUT_OPTIONS_S[i] == savedTimeout) {
+        lcdTimeoutIndex = i;
+        break;
+      }
+    }
+    lcdIdleTimeoutMs = static_cast<uint32_t>(LCD_TIMEOUT_OPTIONS_S[lcdTimeoutIndex]) * 1000UL;
+  }
+  enableLcdTimeoutPicker();
+
   Serial.println("\nDaily Plan Assistant V4 firmware initialized.");
   Serial.printf("Touch buttons: Y=GPIO %u, Z=GPIO %u, Ctrl=GPIO %u (Ctrl+Z undo, Ctrl+Y redo, 5s torch)\n",
                 Config::BUTTON_C, Config::BUTTON_D, Config::BUTTON_E);
@@ -5073,7 +5165,7 @@ void loop() {
   updateTimerAndClock();
   updateFlashlight();
   serviceBacklightIdle();
-  serviceNoSleepNotice();
+  serviceLcdNotice();
   refreshDisplayIfNeeded();
 
   // Work-over message: remain visible briefly before going to gym/library.
