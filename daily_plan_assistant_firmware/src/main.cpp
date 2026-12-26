@@ -439,8 +439,9 @@ bool setLcdBacklightMode(LcdBacklightMode mode);
 constexpr uint32_t LCD_IDLE_TIMEOUT_MS = 15000;
 uint32_t lastUserActivityMs = 0;
 bool lcdIdleOff = false;
-uint8_t lcdWakeTapCount = 0;
-uint32_t lcdWakeFirstTapMs = 0;
+uint8_t lcdWakePatternIndex = 0;
+bool isAlarmState();
+String normalizeButtonLabels(String text);
 
 // Button input and gesture state. TTP223 outputs are active HIGH.
 struct ButtonInput {
@@ -706,17 +707,43 @@ void renderLcd() {
 
 void setLcdRows(const String &first, const String &second) {
   if (historyPromptActive && !historyPromptRendering) return;
-  lcdLines[0] = first;
-  lcdLines[1] = second;
+  lcdLines[0] = normalizeButtonLabels(first);
+  lcdLines[1] = normalizeButtonLabels(second);
   displayDirty = true;
   renderLcd();
 }
 
 void serviceBacklightIdle() {
+  if (isAlarmState()) {
+    if (lcdIdleOff || lcdBacklightMode == LcdBacklightMode::OFF) {
+      setLcdBacklightMode(LcdBacklightMode::ON);
+      lcdIdleOff = false;
+    }
+    lastUserActivityMs = millis();
+    return;
+  }
   if (!lcdIdleOff && static_cast<uint32_t>(millis() - lastUserActivityMs) >= LCD_IDLE_TIMEOUT_MS) {
     setLcdBacklightMode(LcdBacklightMode::OFF);
     lcdIdleOff = true;
   }
+}
+
+String normalizeButtonLabels(String text) {
+  text.replace("PRESS D", "PRESS Y");
+  text.replace("PRESS C", "PRESS Z");
+  text.replace("D =", "Y =");
+  text.replace("C =", "Z =");
+  text.replace(" D/", " Y/");
+  text.replace(" C/", " Z/");
+  text.replace(" D=", " Y=");
+  text.replace(" C=", " Z=");
+  text.replace("D=", "Y=");
+  text.replace("C=", "Z=");
+  text.replace(" D ", " Y ");
+  text.replace(" C ", " Z ");
+  text.replace("D when", "Y when");
+  text.replace("C when", "Z when");
+  return text;
 }
 
 String firstNumberIn(const String &text) {
@@ -1051,15 +1078,18 @@ void makeCompactDisplay(const String &raw, String &first, String &second) {
       if (second.length() > 16) second = second.substring(0, 15) + "~";
     }
   }
+  first = normalizeButtonLabels(first);
+  second = normalizeButtonLabels(second);
 }
 
 void showMessage(const String &text) {
-  currentMessage = text;
+  const String normalized = normalizeButtonLabels(text);
+  currentMessage = normalized;
   if (historyPromptActive) return;
   String first, second;
-  makeCompactDisplay(text, first, second);
+  makeCompactDisplay(normalized, first, second);
   setLcdRows(first, second);
-  if (uartScreenTrace) Serial.printf("[LCD] %s\n", text.c_str());
+  if (uartScreenTrace) Serial.printf("[LCD] %s\n", normalized.c_str());
 }
 
 void refreshDisplayIfNeeded() {
@@ -1338,7 +1368,7 @@ void requestHistoryOperation(HistoryOperation operation) {
   historyPromptActive = true;
   historyPromptRendering = true;
   setLcdRows(operation == HistoryOperation::UNDO ? "CONFIRM UNDO?" : "CONFIRM REDO?",
-             "D=YES C=NO");
+             "Y=YES Z=NO");
   historyPromptRendering = false;
   Serial.printf("[history] %s requested; waiting for D=confirm or C=cancel.\n",
                 operation == HistoryOperation::UNDO ? "Undo" : "Redo");
@@ -1483,20 +1513,33 @@ InputAction readInputAction() {
   const ButtonEdge yEdge = updateButtonInput(buttonD, now);
   const ButtonEdge ctrlEdge = updateButtonInput(buttonE, now);
 
-  // A dark idle display requires two taps: the first wakes the backlight and
-  // the second is delivered to the application as a normal button action.
-  if (lcdIdleOff && (zEdge == ButtonEdge::RELEASED ||
-                     yEdge == ButtonEdge::RELEASED ||
-                     ctrlEdge == ButtonEdge::RELEASED)) {
-    if (lcdWakeTapCount == 0 || static_cast<uint32_t>(now - lcdWakeFirstTapMs) > 1200) {
-      lcdWakeTapCount = 1;
-      lcdWakeFirstTapMs = now;
-      return InputAction::NONE;
+  if (lcdIdleOff) {
+    // Dark-screen input is a lock, not a normal button mode. Consume every
+    // release until the exact Ctrl,Z,Y,Ctrl,Z,Y wake pattern is completed.
+    const uint8_t expected[] = {2, 0, 1, 2, 0, 1}; // Ctrl, Z, Y, Ctrl, Z, Y.
+    const bool released = zEdge == ButtonEdge::RELEASED || yEdge == ButtonEdge::RELEASED ||
+                          ctrlEdge == ButtonEdge::RELEASED;
+    if (released) {
+      const uint8_t actual = ctrlEdge == ButtonEdge::RELEASED ? 2 :
+                             zEdge == ButtonEdge::RELEASED ? 0 : 1;
+      if (actual == expected[lcdWakePatternIndex]) ++lcdWakePatternIndex;
+      else lcdWakePatternIndex = actual == expected[0] ? 1 : 0;
+      if (lcdWakePatternIndex == sizeof(expected)) {
+        lcdWakePatternIndex = 0;
+        setLcdBacklightMode(LcdBacklightMode::ON);
+        lcdIdleOff = false;
+        lastUserActivityMs = now;
+      }
     }
-    lcdWakeTapCount = 0;
-    setLcdBacklightMode(LcdBacklightMode::ON);
-    lcdIdleOff = false;
-    lastUserActivityMs = now;
+
+    // Ctrl remains special while locked: a five-second hold still controls the
+    // torch, but its release is never forwarded to the daily-plan state machine.
+    if (buttonE.stablePressed && !buttonE.longGestureFired &&
+        static_cast<uint32_t>(now - buttonE.pressedSinceMs) >= Config::FLASHLIGHT_HOLD_MS) {
+      buttonE.longGestureFired = true;
+      return InputAction::FLASHLIGHT_TOGGLE;
+    }
+    return InputAction::NONE;
   }
 
   // E long press is deliberately checked while the button is still held. A
@@ -3210,7 +3253,7 @@ void printUartHelp() {
   Serial.println("\n=== DAILY PLAN DEBUG CONSOLE ===");
   Serial.println("help                         Show this command list");
   Serial.println("status                       State, location, progress and memory");
-  Serial.println("buttons                      Explain C/D/E gestures and history controls");
+  Serial.println("buttons                      Explain Y/Z/Ctrl gestures and history controls");
   Serial.println("clock                        Show local clock and simulation mode");
   Serial.println("wifi | wifi status           Show Wi-Fi radio, link and shutdown policy");
   Serial.println("wifi on | wifi off           Connect or power down Wi-Fi now");
@@ -3221,7 +3264,7 @@ void printUartHelp() {
   Serial.println("clock real                   Return to NTP/system clock (test progress stays RAM-only)");
   Serial.println("debug reboot                 Discard test state and reboot to saved progress");
   Serial.println("speed <1|2|5|10|30|60|300>   Set clock + countdown speed");
-  Serial.println("button C | button D          Simulate a physical C/D press");
+  Serial.println("button Y | button Z          Simulate a physical Y/Z press");
   Serial.println("undo | redo                  Request the confirmed history action");
   Serial.println("next                         Finish current timer / jump to next time gate");
   Serial.println("prayers                      Show today's prayer times and completion flags");
@@ -3242,7 +3285,7 @@ void printUartHelp() {
   Serial.println("freq <hz> / duty <pct>       Legacy LCD contrast controls");
   Serial.println("pwm <hz> <pct> / on / off    LCD contrast PWM; active LOW (default 36 kHz)");
   Serial.println("relay pulse [ms] or tr [ms]  Pulse both relays together (sleep/start only)");
-  Serial.println("verbose on|off               Print LCD text and physical C/D button presses");
+  Serial.println("verbose on|off               Print LCD text and physical Y/Z/Ctrl presses");
   Serial.println("Terminal: echo | Backspace | Delete | arrows edit / browse command history");
   Serial.println("================================\n");
 }
@@ -3402,7 +3445,7 @@ void jumpToNextTimeGate() {
     return;
   }
   if (isAlarmState()) {
-    Serial.println("[next] Acknowledging the active alarm with simulated D.");
+    Serial.println("[next] Acknowledging the active alarm with simulated Y.");
     processButtonCommand(Button::D);
     return;
   }
@@ -3419,7 +3462,7 @@ void jumpToNextTimeGate() {
     return;
   }
   if (timerMode == TimerMode::COUNT_UP) {
-    Serial.println("[next] Completing the current manual step with simulated D press.");
+    Serial.println("[next] Completing the current manual step with simulated Y press.");
     processButtonCommand(Button::D);
     return;
   }
@@ -3467,7 +3510,7 @@ void jumpToNextTimeGate() {
     setDebugClockEpoch(targetEpoch);
     Serial.println("[next] Clock moved to the next scheduled time gate.");
   } else {
-    Serial.println("[next] No future time gate for the current state. Use BUTTON D/C.");
+    Serial.println("[next] No future time gate for the current state. Use BUTTON Y/Z.");
   }
 }
 
@@ -4557,7 +4600,7 @@ void waitForDiagnosticButtonsReleased() {
   while (diagnosticPressedMask() != 0) {
     if (!warningShown) {
       setLcdRows("RELEASE BUTTONS", "THEN CONTINUE");
-      Serial.println("[test] A button is held. Release C, D and E before continuing.");
+    Serial.println("[test] A button is held. Release Y, Z and Ctrl before continuing.");
       warningShown = true;
     }
     delay(10);
@@ -4623,8 +4666,8 @@ void runPhysicalButtonDiagnostic(DiagnosticResults &results,
 
 void recordManualDiagnostic(DiagnosticResults &results, const char *label) {
   waitForDiagnosticButtonsReleased();
-  setLcdRows(label, "D=PASS C=FAIL E=SKIP");
-  Serial.printf("[test] %s: touch D=pass, C=fail, E=skip (30 s).\n", label);
+  setLcdRows(label, "Y=PASS Z=FAIL C=SKIP");
+  Serial.printf("[test] %s: touch Y=pass, Z=fail, Ctrl=skip (30 s).\n", label);
 
   const DiagnosticKey choice = waitForDiagnosticKey(30000);
   if (choice == DiagnosticKey::D) {
@@ -4644,15 +4687,15 @@ void runStartupSystemTest() {
   DiagnosticResults results;
 
   waitForDiagnosticButtonsReleased();
-  setLcdRows("RUN SELF TEST?", "D=RUN C=SKIP");
-  Serial.println("\n[test] Startup self-test is ready. Touch D to run or C to skip.");
+  setLcdRows("RUN SELF TEST?", "Y=RUN Z=SKIP");
+  Serial.println("\n[test] Startup self-test is ready. Touch Y to run or Z to skip.");
   Serial.println("[test] This prompt appears before Wi-Fi/NTP setup.");
 
   DiagnosticKey choice = DiagnosticKey::NONE;
   while (choice != DiagnosticKey::D && choice != DiagnosticKey::C) {
     choice = waitForDiagnosticKey(0);
     if (choice == DiagnosticKey::E) {
-      setLcdRows("USE C OR D", "D=RUN C=SKIP");
+      setLcdRows("USE Y OR Z", "Y=RUN Z=SKIP");
     }
   }
 
@@ -4752,7 +4795,7 @@ void runStartupSystemTest() {
 
   // 6. Relay test is separately confirmed because it energizes connected loads.
   waitForDiagnosticButtonsReleased();
-  setLcdRows("RELAY TEST?", "D=RUN C/E=SKIP");
+  setLcdRows("RELAY TEST?", "Y=RUN Z/C=SKIP");
   Serial.println("[test] Relay test will energize left/right relay outputs separately and together.");
   choice = DiagnosticKey::NONE;
   while (choice != DiagnosticKey::D &&
@@ -4894,10 +4937,10 @@ void loop() {
   const InputAction inputAction = readInputAction();
   if (inputAction != InputAction::NONE) {
     if (uartScreenTrace) {
-      const char *label = inputAction == InputAction::C ? "C" :
-                          inputAction == InputAction::D ? "D" :
-                          inputAction == InputAction::UNDO_REQUEST ? "E/UNDO" :
-                          inputAction == InputAction::REDO_REQUEST ? "C+D/REDO" : "E/FLASHLIGHT";
+      const char *label = inputAction == InputAction::C ? "Z" :
+                          inputAction == InputAction::D ? "Y" :
+                          inputAction == InputAction::UNDO_REQUEST ? "Ctrl+Z/UNDO" :
+                          inputAction == InputAction::REDO_REQUEST ? "Ctrl+Y/REDO" : "Ctrl/TORCH";
       Serial.printf("[BUTTON] Gesture %s.\n", label);
     }
     processInputAction(inputAction);

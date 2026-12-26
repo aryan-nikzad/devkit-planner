@@ -51,7 +51,7 @@ The root-level layout is intentional: it avoids the nested-path error observed w
 2. Enter the Wi-Fi SSID and password in `include/secrets.h`.
 3. Keep `secrets.h` private. It is ignored by `.gitignore` and is not included in the release ZIP.
 
-Timezone is Iran Standard Time (UTC+03:30). NTP fallback groups include the Iran pool (0-2.ir.pool.ntp.org), Asia pool (0-2.asia.pool.ntp.org), Google, Cloudflare, Microsoft, Apple, Ubuntu and the global pool. The Iran country pool can be sparse, so the Asia group is an intentional fallback. At boot, Wi-Fi is retried three times per batch; after a failed batch, press D to retry or C to continue offline. NTP tries all server groups for three rounds before the same D/C choice appears. If no Wi-Fi credentials are configured, network setup is skipped.
+Timezone is Iran Standard Time (UTC+03:30). NTP fallback groups include the Iran pool (0-2.ir.pool.ntp.org), Asia pool (0-2.asia.pool.ntp.org), Google, Cloudflare, Microsoft, Apple, Ubuntu and the global pool. The Iran country pool can be sparse, so the Asia group is an intentional fallback. At boot, Wi-Fi is retried three times per batch; after a failed batch, press Y to retry or Z to continue offline. NTP tries all server groups for three rounds before the same Y/Z choice appears. If no Wi-Fi credentials are configured, network setup is skipped.
 
 ## Build and upload on Ubuntu
 
@@ -75,7 +75,7 @@ Open the serial monitor at **115200 baud**. Enter one command per line. The cons
 | Command | Purpose |
 |---|---|
 | `help` | Show all commands |
-| `buttons` | Explain C/D/E meanings, gestures and history controls |
+| `buttons` | Explain Y/Z/Ctrl meanings, gestures and history controls |
 | `status` | Current state, location, progress flags, counters, memory and debug mode |
 | `clock` | Show local date/time, clock source and speed |
 | `prayers` | Show today's Fajr, Dhuhr and Maghrib times, plus arrived/done state |
@@ -97,7 +97,7 @@ The debug clock is virtual, RAM-only, and never written to NVS or the system clo
 | `clock real` | Leave simulation and return to the ESP32 system/NTP clock at 1×; test state stays volatile |
 | `debug reboot` | Discard RAM-only test state and reboot to the last real NVS progress |
 | `next` | Finish the active countdown, advance a wake-up stage, acknowledge an active alarm, or jump to the next supported clock gate |
-| `button C` / `button D` | Inject a simulated button press into the same handler used by the physical buttons |
+| `button Y` / `button Z` | Inject a simulated button press into the same handler used by the physical buttons |
 
 Example test session (Flow A):
 
@@ -105,30 +105,30 @@ Example test session (Flow A):
 clock set 2026-01-01 05:00:00
 test start
 prayers
-button D
+button Y
 status
 ```
 
-For Flow B or C, set the simulated clock to `16:25:00` or `19:00:00`, run `test start`, then `button D`. To test the Fajr wake alarm, set the clock to one minute before Fajr, run `test start`, then `next`.
+For Flow B or C, set the simulated clock to `16:25:00` or `19:00:00`, run `test start`, then `button Y`. To test the Fajr wake alarm, set the clock to one minute before Fajr, run `test start`, then `next`.
 
 `speed 60` means one simulated minute passes in approximately one real second. It accelerates both the virtual clock and countdown timers. The 0.5-second relay blink and short user-interface debounce remain real-time.
 
-`next` advances timers and known clock gates; ordinary yes/no prompts should be answered with `button C` or `button D`. On a meal stopwatch, `next` simulates D to finish the manual meal step.
+`next` advances timers and known clock gates; ordinary yes/no prompts should be answered with `button Z` or `button Y`. On a meal stopwatch, `next` simulates Y to finish the manual meal step.
 
 ### Hardware diagnostics
 
-At every boot, immediately after hardware/preferences initialization and before Wi-Fi/NTP setup, the LCD asks whether to run the hardware diagnostic. Touch D to run or C to skip. The question waits for all touch buttons to be released, then requires a fresh touch so a button held during reset cannot silently select an option.
+At every boot, immediately after hardware/preferences initialization and before Wi-Fi/NTP setup, the LCD asks whether to run the hardware diagnostic. Touch Y to run or Z to skip. The question waits for all touch buttons to be released, then requires a fresh touch so a button held during reset cannot silently select an option.
 
 The comprehensive diagnostic checks:
 
-1. TTP223 touch button C on GPIO 12, D on GPIO 13, and E on GPIO 14. Each input must be touched separately and released; simultaneous inputs are rejected and each check has a 15-second timeout. TTP223 OUT is LOW at rest and HIGH while touched, so power each module from 3.3 V and connect its OUT and GND to the ESP32-S3.
+1. TTP223 touch button Y on GPIO 12, Z on GPIO 13, and Ctrl on GPIO 14. Each input must be touched separately and released; simultaneous inputs are rejected and each check has a 15-second timeout. TTP223 OUT is LOW at rest and HIGH while touched, so power each module from 3.3 V and connect its OUT and GND to the ESP32-S3.
 2. LCD text across both rows, including digits, lowercase, uppercase, punctuation, and the final character position.
 3. LCD contrast PWM at 15%, 30%, 45%, 60%, 75%, 90%, and 100%, then restores the configured 60%.
 4. Backlight direct ON/OFF and PWM levels of 15%, 40%, 70%, and 100%, then restores direct ON.
 5. The configured DIDIDI audio pattern at the configured frequency and guarded volume.
 6. Left relay (three 250 ms flashes), a 500 ms gap, right relay (three 250 ms flashes), then both relays together (two flashes). The relay phase has its own confirmation prompt because it energizes connected loads.
 
-For visual and audible checks, touch D to mark the result good, C to mark it failed, or E (GPIO 14) to skip that manual confirmation. A lack of confirmation is recorded as a failure. The final LCD/UART summary reports passed, failed, and skipped checks. The diagnostic restores normal contrast, backlight, speaker, and relay states before handing control to the daily planner.
+For visual and audible checks, touch Y to mark the result good, Z to mark it failed, or Ctrl (GPIO 14) to skip that manual confirmation. A lack of confirmation is recorded as a failure. The final LCD/UART summary reports passed, failed, and skipped checks. The diagnostic restores normal contrast, backlight, speaker, and relay states before handing control to the daily planner.
 
 The hardware has no feedback sensors for LCD visibility, contrast quality, backlight output, speaker audibility, or relay contact movement. Those checks require visual/audible inspection and user confirmation; the firmware verifies GPIO input and output sequencing, not the physical result.
 
@@ -168,7 +168,7 @@ GPIO 1 provides a PWM tone output to the amplifier AUX/line input. The default f
 ## First-use checklist
 
 1. Verify the LCD text fits and the contrast is readable.
-2. Run the boot hardware diagnostic and touch C (GPIO 12), D (GPIO 13), and E (GPIO 14) when prompted.
+2. Run the boot hardware diagnostic and touch Y (GPIO 12), Z (GPIO 13), and Ctrl (GPIO 14) when prompted.
 3. Use `status` and `prayers` to inspect clock and CSV data.
 4. Use `beep 1000 250` to verify the amplifier path.
 5. Keep real relay loads disconnected during initial diagnostics. Use `relay pulse 300` to confirm both relays activate together.
@@ -182,7 +182,7 @@ The earlier firmware had passed native C++11 syntax checks against local Arduino
 
 ## LCD text layout
 
-The physical display is a fixed 16-column by 2-row HD44780. Character size cannot be enlarged through software on this module, so routine prompts are converted to short two-row labels rather than horizontally scrolled. Each row is constrained to 16 characters. The full original wording remains available through `screen` or `verbose on` in UART. Meal stopwatches show elapsed/recommended time (for example `12m/25m`), countdowns show `MM:SS LEFT`, and call breaks show both the remaining time and the D-to-end action.
+The physical display is a fixed 16-column by 2-row HD44780. Character size cannot be enlarged through software on this module, so routine prompts are converted to short two-row labels rather than horizontally scrolled. Each row is constrained to 16 characters. The full original wording remains available through `screen` or `verbose on` in UART. Meal stopwatches show elapsed/recommended time (for example `12m/25m`), countdowns show `MM:SS LEFT`, and call breaks show both the remaining time and the Y-to-end action. When the backlight is dark, all buttons are consumed by the lock screen until the exact `Ctrl, Z, Y, Ctrl, Z, Y` sequence is entered; only a five-second Ctrl hold can operate the torch while locked.
 
 ## Safe simulation session
 
@@ -210,11 +210,11 @@ The LCD still uses exactly 16 columns × 2 rows, but routine prompts now use pla
 
 | First row | Second row |
 |---|---|
-| `Tidy your room?` | `C=Yes D=No` |
-| `Have your plan?` | `D=Review C=Make` |
-| `Are you at home?` | `D=Home C=Outside` |
-| `Food ready?` | `D=Have C=Cook` |
-| `Can you pray?` | `D=Pray C=Ghusl` |
+| `Tidy your room?` | `Z=Yes Y=No` |
+| `Have your plan?` | `Y=Review Z=Make` |
+| `Are you at home?` | `Y=Home Z=Outside` |
+| `Food ready?` | `Y=Have Z=Cook` |
+| `Can you pray?` | `Y=Pray Z=Ghusl` |
 | `Pray Dhuhr, Asr` | `D when finished` |
 | `Start eating now` | `D = Started` |
 | `Focus on work` | `Time left 25:00` |
