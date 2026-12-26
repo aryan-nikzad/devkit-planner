@@ -14,8 +14,10 @@ constexpr uint8_t LCD_CONTRAST = 4;
 constexpr uint32_t LCD_PWM_HZ = 36000;
 constexpr uint8_t LCD_PWM_BITS = 10;
 constexpr uint8_t LCD_CONTRAST_PERCENT = 60;
-constexpr uint32_t LCD_BACKLIGHT_PWM_HZ = 5000;
+constexpr uint32_t LCD_BACKLIGHT_PWM_HZ = 36000; // Above audible range to avoid amplifier whine.
 constexpr uint8_t LCD_BACKLIGHT_PERCENT = 100;
+constexpr uint8_t LCD_PEEK_BACKLIGHT_PERCENT = 20; // Locked-screen dim flash on a non-unlock key.
+constexpr uint16_t LCD_PEEK_MS = 5000;             // Duration of the locked-screen dim flash.
 
 // TTP223 touch-module outputs are LOW at rest and HIGH while touched.
 constexpr uint8_t BUTTON_Y = 12;  // Yes / main action.

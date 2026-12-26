@@ -440,6 +440,12 @@ constexpr uint32_t LCD_IDLE_TIMEOUT_MS = 15000;
 uint32_t lastUserActivityMs = 0;
 bool lcdIdleOff = false;
 uint8_t lcdWakePatternIndex = 0;
+bool lcdPeekActive = false;
+uint32_t lcdPeekStartMs = 0;
+bool noSleepMode = false; // Z+Y+Ctrl chord: screen never auto-dims.
+bool threeChordLatched = false;
+uint32_t threeChordFirstPressMs = 0;
+void beginLcdPeek();
 bool isAlarmState();
 String normalizeButtonLabels(String text);
 
@@ -696,6 +702,7 @@ void renderLcd() {
   if (lcdIdleOff && !passiveProgress) {
     setLcdBacklightMode(LcdBacklightMode::ON);
     lcdIdleOff = false;
+    lcdPeekActive = false;
   }
   if (!passiveProgress) lastUserActivityMs = millis();
   lcd.setCursor(0, 0);
@@ -719,12 +726,31 @@ void serviceBacklightIdle() {
       setLcdBacklightMode(LcdBacklightMode::ON);
       lcdIdleOff = false;
     }
+    lcdPeekActive = false;
     lastUserActivityMs = millis();
     return;
   }
-  if (!lcdIdleOff && static_cast<uint32_t>(millis() - lastUserActivityMs) >= LCD_IDLE_TIMEOUT_MS) {
+  if (noSleepMode) {
+    // Chord-enabled: keep the backlight lit regardless of idle timers.
+    if (lcdIdleOff || lcdBacklightMode == LcdBacklightMode::OFF) {
+      setLcdBacklightMode(LcdBacklightMode::ON);
+      lcdIdleOff = false;
+    }
+    lcdPeekActive = false;
+    return;
+  }
+  if (lcdIdleOff) {
+    // Expire the dim flash from a non-unlock key and return to a dark lock screen.
+    if (lcdPeekActive && static_cast<uint32_t>(millis() - lcdPeekStartMs) >= Config::LCD_PEEK_MS) {
+      setLcdBacklightMode(LcdBacklightMode::OFF);
+      lcdPeekActive = false;
+    }
+    return;
+  }
+  if (static_cast<uint32_t>(millis() - lastUserActivityMs) >= LCD_IDLE_TIMEOUT_MS) {
     setLcdBacklightMode(LcdBacklightMode::OFF);
     lcdIdleOff = true;
+    lcdPeekActive = false;
   }
 }
 
@@ -1511,29 +1537,82 @@ bool cdChordAborted = false;
 bool cdChordRedoFired = false;
 uint32_t cdChordStartMs = 0;
 
+void beginLcdPeek() {
+  // Locked-screen feedback: briefly light the backlight at the dim peek level.
+  if (!lcdIdleOff) return;
+  lcdBacklightPercent = Config::LCD_PEEK_BACKLIGHT_PERCENT;
+  if (setLcdBacklightMode(LcdBacklightMode::PWM)) {
+    lcdPeekActive = true;
+    lcdPeekStartMs = millis();
+  }
+}
+
 InputAction readInputAction() {
   const uint32_t now = millis();
   const ButtonEdge zEdge = updateButtonInput(buttonC, now);
   const ButtonEdge yEdge = updateButtonInput(buttonD, now);
   const ButtonEdge ctrlEdge = updateButtonInput(buttonE, now);
 
+  // All three buttons held together toggles no-sleep mode. The chord is latched
+  // until every button is released again, so one hold can never fire twice.
+  const bool allThreePressed = buttonC.stablePressed && buttonD.stablePressed && buttonE.stablePressed;
+  const bool allThreeRawPressed = buttonC.lastRawPressed && buttonD.lastRawPressed && buttonE.lastRawPressed;
+  if (allThreePressed) {
+    if (threeChordFirstPressMs == 0) threeChordFirstPressMs = now;
+  } else if (!buttonC.stablePressed && !buttonD.stablePressed && !buttonE.stablePressed &&
+             !allThreeRawPressed) {
+    threeChordFirstPressMs = 0;
+    threeChordLatched = false;
+  } else if (threeChordFirstPressMs != 0 &&
+             static_cast<uint32_t>(now - threeChordFirstPressMs) <= Config::BUTTON_CHORD_WINDOW_MS) {
+    // The third button has not stabilized yet within the chord window: keep
+    // evaluating on the raw levels so a fast simultaneous press still counts.
+    if (allThreeRawPressed && !threeChordLatched) {
+      threeChordLatched = true;
+      noSleepMode = !noSleepMode;
+      lastUserActivityMs = now;
+      if (noSleepMode) {
+        if (lcdIdleOff) {
+          setLcdBacklightMode(LcdBacklightMode::ON);
+          lcdIdleOff = false;
+          lcdPeekActive = false;
+          lcdWakePatternIndex = 0;
+        }
+        Serial.println("[lcd] No-sleep mode ON (all-three-button chord): backlight stays on.");
+      } else {
+        Serial.println("[lcd] No-sleep mode OFF (all-three-button chord): idle dim timeout restored.");
+      }
+    }
+  } else {
+    threeChordFirstPressMs = 0;
+  }
+
   if (lcdIdleOff) {
     // Dark-screen input is a lock, not a normal button mode. Consume every
     // release until the exact Ctrl,Z,Y,Ctrl,Z,Y wake pattern is completed.
+    // Any press that does not complete that wake pattern only produces a
+    // short dim flash so the user can glance at the screen without unlocking.
     const uint8_t expected[] = {2, 0, 1, 2, 0, 1}; // Ctrl, Z, Y, Ctrl, Z, Y.
     const bool released = zEdge == ButtonEdge::RELEASED || yEdge == ButtonEdge::RELEASED ||
                           ctrlEdge == ButtonEdge::RELEASED;
     if (released) {
       const uint8_t actual = ctrlEdge == ButtonEdge::RELEASED ? 2 :
                              zEdge == ButtonEdge::RELEASED ? 0 : 1;
-      if (actual == expected[lcdWakePatternIndex]) ++lcdWakePatternIndex;
-      else lcdWakePatternIndex = actual == expected[0] ? 1 : 0;
-      if (lcdWakePatternIndex == sizeof(expected)) {
-        lcdWakePatternIndex = 0;
-        setLcdBacklightMode(LcdBacklightMode::ON);
-        lcdIdleOff = false;
-        lastUserActivityMs = now;
+      bool woke = false;
+      if (actual == expected[lcdWakePatternIndex]) {
+        ++lcdWakePatternIndex;
+        if (lcdWakePatternIndex == sizeof(expected)) {
+          lcdWakePatternIndex = 0;
+          setLcdBacklightMode(LcdBacklightMode::ON);
+          lcdIdleOff = false;
+          lcdPeekActive = false;
+          lastUserActivityMs = now;
+          woke = true;
+        }
+      } else {
+        lcdWakePatternIndex = actual == expected[0] ? 1 : 0;
       }
+      if (!woke) beginLcdPeek();
     }
 
     // Ctrl remains special while locked: a five-second hold still controls the
@@ -3278,7 +3357,7 @@ void printUartHelp() {
   Serial.println("contrast <0-100>             Set LCD contrast duty");
   Serial.println("contrast hz <1000-40000>     Set contrast PWM frequency");
   Serial.println("backlight <pwm|on|off|0-100> Set backlight mode / PWM brightness");
-  Serial.println("backlight hz <500-30000>     Set backlight PWM frequency");
+  Serial.println("backlight hz <500-40000>     Set backlight PWM frequency");
   Serial.println("night guard [on|off]         Persistently cap ALL audio output at 1% (default ON)");
   Serial.println("night guard on|off           Persistently cap audio at 1% (default ON)");
   Serial.println("volume <0-100>               Set speaker/AUX signal amplitude");
@@ -3642,8 +3721,8 @@ void processUartCommand(String command) {
     }
   } else if (lower.startsWith("backlight hz ")) {
     long frequency = lower.substring(13).toInt();
-    if (frequency < 500 || frequency > 30000) {
-      Serial.println("Backlight frequency must be 500..30000 Hz.");
+    if (frequency < 500 || frequency > 40000) {
+      Serial.println("Backlight frequency must be 500..40000 Hz.");
     } else {
       const uint32_t previousFrequency = lcdBacklightFrequency;
       const bool pwmWasActive = lcdBacklightMode == LcdBacklightMode::PWM;
