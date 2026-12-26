@@ -436,19 +436,87 @@ LcdBacklightMode lcdBacklightMode = LcdBacklightMode::ON;
 bool lcdBacklightPwmAttached = false;
 uint32_t lcdBacklightFrequency = Config::LCD_BACKLIGHT_PWM_HZ;
 
-// Button debouncing.
-struct ButtonDebouncer {
+// Button input and gesture state. Physical buttons are active LOW.
+struct ButtonInput {
   uint8_t pin;
-  bool stableHigh;
-  bool lastReadingHigh;
+  bool stablePressed;
+  bool lastRawPressed;
   uint32_t lastChangeMs;
-  explicit ButtonDebouncer(uint8_t inputPin)
-      : pin(inputPin), stableHigh(true), lastReadingHigh(true), lastChangeMs(0) {}
+  uint32_t pressedSinceMs;
+  bool longGestureFired;
+  explicit ButtonInput(uint8_t inputPin)
+      : pin(inputPin), stablePressed(false), lastRawPressed(false), lastChangeMs(0),
+        pressedSinceMs(0), longGestureFired(false) {}
 };
-ButtonDebouncer buttonC(Config::BUTTON_C);
-ButtonDebouncer buttonD(Config::BUTTON_D);
+ButtonInput buttonC(Config::BUTTON_C);
+ButtonInput buttonD(Config::BUTTON_D);
+ButtonInput buttonE(Config::BUTTON_E);
 
-enum class Button : uint8_t { NONE, C, D };
+enum class Button : uint8_t { NONE, C, D, E };
+enum class InputAction : uint8_t { NONE, C, D, UNDO_REQUEST, REDO_REQUEST, FLASHLIGHT_TOGGLE };
+
+// The undo/redo history is deliberately volatile. Normal daily progress still
+// uses the existing Preferences checkpoint, but this history is cleared on reboot.
+struct AppSnapshot {
+  SavedState saved;
+  State state;
+  State prayerReturnState;
+  State afterPomodoroBreak;
+  State recoveryState;
+  State recoveryNextD;
+  State pendingEveningResumeTarget;
+  Location locationState;
+  WorkContext workContext;
+  MealContext mealContext;
+  TimerMode timerMode;
+  bool bootedBeforeFajr;
+  bool wakeAlarmActive;
+  bool startWindowCountdown;
+  bool pendingEveningResume;
+  bool eveningPrayerAllowed;
+  bool prayerCheckActive;
+  bool inFlowB;
+  bool callEndedDuringBreak;
+  bool callWasForcedToStop;
+  bool relaxWillSkipHome;
+  bool wakeClothesAreGymSuit;
+  uint8_t currentPrayerIndex;
+  uint8_t prayerScanIndex;
+  uint8_t wakeAlarmStage;
+  uint8_t masterBuildIndex;
+  uint8_t sleepStepIndex;
+  uint8_t callsAtStartOfToday;
+  uint8_t lastShownMinute;
+  uint32_t lastClockSaveMs;
+  uint32_t lastTimerDisplayMs;
+  uint32_t timerStartMs;
+  uint32_t timerDurationMs;
+  uint32_t timerLastRenderedMinute;
+  uint32_t wakeStageStartMs;
+  uint32_t audioPatternStartMs;
+  uint32_t audioPatternIndex;
+  uint32_t lastWakeBlinkMs;
+  bool wakeBlinkOn;
+  uint32_t relaxEndEpoch;
+  uint32_t gateEpoch;
+  uint32_t mealElapsedSeconds;
+  uint32_t timerDisplayStartMs;
+  uint8_t alarmBeepIndex;
+  uint32_t alarmPatternMs;
+  char currentMessage[160];
+  char lcdLines[2][17];
+};
+
+enum class HistoryOperation : uint8_t { NONE, UNDO, REDO };
+AppSnapshot undoHistory[Config::HISTORY_CAPACITY];
+AppSnapshot redoHistory[Config::HISTORY_CAPACITY];
+uint8_t undoHistoryCount = 0;
+uint8_t redoHistoryCount = 0;
+HistoryOperation historyPromptOperation = HistoryOperation::NONE;
+bool historyPromptActive = false;
+bool historyPromptRendering = false;
+bool flashlightActive = false;
+uint32_t flashlightStartedMs = 0;
 
 // -----------------------------------------------------------------------------
 // Time helpers
@@ -623,6 +691,7 @@ void renderLcd() {
 }
 
 void setLcdRows(const String &first, const String &second) {
+  if (historyPromptActive && !historyPromptRendering) return;
   lcdLines[0] = first;
   lcdLines[1] = second;
   displayDirty = true;
@@ -965,6 +1034,7 @@ void makeCompactDisplay(const String &raw, String &first, String &second) {
 
 void showMessage(const String &text) {
   currentMessage = text;
+  if (historyPromptActive) return;
   String first, second;
   makeCompactDisplay(text, first, second);
   setLcdRows(first, second);
@@ -1010,6 +1080,7 @@ void showRemaining(const String &label, uint32_t secondsRemaining, uint16_t reco
     second = "Time left " + twoDigits(secondsRemaining / 60) + ":" + twoDigits(secondsRemaining % 60);
   }
   currentMessage = title + " / " + second;
+  if (historyPromptActive) return;
   setLcdRows(title, second);
 }
 
@@ -1033,7 +1104,252 @@ void saveProgress() {
   if (!debugSessionActive) preferences.putBytes("day", &saved, sizeof(saved));
 }
 
+void stopAllAlarmOutputs();
+void startRepeatingAlarm();
+
+void copySnapshotText(char *destination, size_t capacity, const String &source) {
+  if (capacity == 0) return;
+  source.toCharArray(destination, capacity);
+  destination[capacity - 1] = '\0';
+}
+
+void captureAppSnapshot(AppSnapshot &snapshot) {
+  memset(&snapshot, 0, sizeof(snapshot));
+  snapshot.saved = saved;
+  snapshot.state = state;
+  snapshot.prayerReturnState = prayerReturnState;
+  snapshot.afterPomodoroBreak = afterPomodoroBreak;
+  snapshot.recoveryState = recoveryState;
+  snapshot.recoveryNextD = recoveryNextD;
+  snapshot.pendingEveningResumeTarget = pendingEveningResumeTarget;
+  snapshot.locationState = locationState;
+  snapshot.workContext = workContext;
+  snapshot.mealContext = mealContext;
+  snapshot.timerMode = timerMode;
+  snapshot.bootedBeforeFajr = bootedBeforeFajr;
+  snapshot.wakeAlarmActive = wakeAlarmActive;
+  snapshot.startWindowCountdown = startWindowCountdown;
+  snapshot.pendingEveningResume = pendingEveningResume;
+  snapshot.eveningPrayerAllowed = eveningPrayerAllowed;
+  snapshot.prayerCheckActive = prayerCheckActive;
+  snapshot.inFlowB = inFlowB;
+  snapshot.callEndedDuringBreak = callEndedDuringBreak;
+  snapshot.callWasForcedToStop = callWasForcedToStop;
+  snapshot.relaxWillSkipHome = relaxWillSkipHome;
+  snapshot.wakeClothesAreGymSuit = wakeClothesAreGymSuit;
+  snapshot.currentPrayerIndex = currentPrayerIndex;
+  snapshot.prayerScanIndex = prayerScanIndex;
+  snapshot.wakeAlarmStage = wakeAlarmStage;
+  snapshot.masterBuildIndex = masterBuildIndex;
+  snapshot.sleepStepIndex = sleepStepIndex;
+  snapshot.callsAtStartOfToday = callsAtStartOfToday;
+  snapshot.lastShownMinute = lastShownMinute;
+  snapshot.lastClockSaveMs = lastClockSaveMs;
+  snapshot.lastTimerDisplayMs = lastTimerDisplayMs;
+  snapshot.timerStartMs = timerStartMs;
+  snapshot.timerDurationMs = timerDurationMs;
+  snapshot.timerLastRenderedMinute = timerLastRenderedMinute;
+  snapshot.wakeStageStartMs = wakeStageStartMs;
+  snapshot.audioPatternStartMs = audioPatternStartMs;
+  snapshot.audioPatternIndex = audioPatternIndex;
+  snapshot.lastWakeBlinkMs = lastWakeBlinkMs;
+  snapshot.wakeBlinkOn = wakeBlinkOn;
+  snapshot.relaxEndEpoch = relaxEndEpoch;
+  snapshot.gateEpoch = gateEpoch;
+  snapshot.mealElapsedSeconds = mealElapsedSeconds;
+  snapshot.timerDisplayStartMs = timerDisplayStartMs;
+  snapshot.alarmBeepIndex = alarmBeepIndex;
+  snapshot.alarmPatternMs = alarmPatternMs;
+  copySnapshotText(snapshot.currentMessage, sizeof(snapshot.currentMessage), currentMessage);
+  copySnapshotText(snapshot.lcdLines[0], sizeof(snapshot.lcdLines[0]), lcdLines[0]);
+  copySnapshotText(snapshot.lcdLines[1], sizeof(snapshot.lcdLines[1]), lcdLines[1]);
+}
+
+bool snapshotsDiffer(const AppSnapshot &left, const AppSnapshot &right) {
+  AppSnapshot a = left;
+  AppSnapshot b = right;
+  // The checkpoint timestamp is expected to change when a button action saves
+  // progress; it is not a user-visible state change for history purposes.
+  a.saved.lastSavedEpoch = 0;
+  b.saved.lastSavedEpoch = 0;
+  return memcmp(&a, &b, sizeof(AppSnapshot)) != 0;
+}
+
+void clearHistory() {
+  undoHistoryCount = 0;
+  redoHistoryCount = 0;
+  historyPromptOperation = HistoryOperation::NONE;
+  historyPromptActive = false;
+  historyPromptRendering = false;
+}
+
+void pushSnapshot(AppSnapshot *stack, uint8_t &count, const AppSnapshot &snapshot) {
+  if (count >= Config::HISTORY_CAPACITY) {
+    memmove(stack, stack + 1, (Config::HISTORY_CAPACITY - 1) * sizeof(AppSnapshot));
+    count = Config::HISTORY_CAPACITY - 1;
+  }
+  stack[count++] = snapshot;
+}
+
+AppSnapshot popSnapshot(AppSnapshot *stack, uint8_t &count) {
+  AppSnapshot snapshot{};
+  if (count == 0) return snapshot;
+  snapshot = stack[--count];
+  return snapshot;
+}
+
+bool historyStateIsRoutineAlarm(State candidate) {
+  return candidate == State::RELAX_ALARM || candidate == State::POMO_ALARM ||
+         candidate == State::CALL_ALARM || candidate == State::GYM_ALARM;
+}
+
+void restoreAppSnapshot(const AppSnapshot &snapshot) {
+  const bool keepFlashlight = flashlightActive;
+  speakerStop();
+  wakeLight(false);
+
+  saved = snapshot.saved;
+  state = snapshot.state;
+  prayerReturnState = snapshot.prayerReturnState;
+  afterPomodoroBreak = snapshot.afterPomodoroBreak;
+  recoveryState = snapshot.recoveryState;
+  recoveryNextD = snapshot.recoveryNextD;
+  pendingEveningResumeTarget = snapshot.pendingEveningResumeTarget;
+  locationState = snapshot.locationState;
+  workContext = snapshot.workContext;
+  mealContext = snapshot.mealContext;
+  timerMode = snapshot.timerMode;
+  bootedBeforeFajr = snapshot.bootedBeforeFajr;
+  wakeAlarmActive = snapshot.wakeAlarmActive;
+  startWindowCountdown = snapshot.startWindowCountdown;
+  pendingEveningResume = snapshot.pendingEveningResume;
+  eveningPrayerAllowed = snapshot.eveningPrayerAllowed;
+  prayerCheckActive = snapshot.prayerCheckActive;
+  inFlowB = snapshot.inFlowB;
+  callEndedDuringBreak = snapshot.callEndedDuringBreak;
+  callWasForcedToStop = snapshot.callWasForcedToStop;
+  relaxWillSkipHome = snapshot.relaxWillSkipHome;
+  wakeClothesAreGymSuit = snapshot.wakeClothesAreGymSuit;
+  currentPrayerIndex = snapshot.currentPrayerIndex;
+  prayerScanIndex = snapshot.prayerScanIndex;
+  wakeAlarmStage = snapshot.wakeAlarmStage;
+  masterBuildIndex = snapshot.masterBuildIndex;
+  sleepStepIndex = snapshot.sleepStepIndex;
+  callsAtStartOfToday = snapshot.callsAtStartOfToday;
+  lastShownMinute = snapshot.lastShownMinute;
+  lastClockSaveMs = snapshot.lastClockSaveMs;
+  lastTimerDisplayMs = snapshot.lastTimerDisplayMs;
+  timerStartMs = snapshot.timerStartMs;
+  timerDurationMs = snapshot.timerDurationMs;
+  timerLastRenderedMinute = snapshot.timerLastRenderedMinute;
+  wakeStageStartMs = snapshot.wakeStageStartMs;
+  audioPatternStartMs = snapshot.audioPatternStartMs;
+  audioPatternIndex = snapshot.audioPatternIndex;
+  lastWakeBlinkMs = snapshot.lastWakeBlinkMs;
+  wakeBlinkOn = snapshot.wakeBlinkOn;
+  relaxEndEpoch = snapshot.relaxEndEpoch;
+  gateEpoch = snapshot.gateEpoch;
+  mealElapsedSeconds = snapshot.mealElapsedSeconds;
+  timerDisplayStartMs = snapshot.timerDisplayStartMs;
+  alarmBeepIndex = snapshot.alarmBeepIndex;
+  alarmPatternMs = snapshot.alarmPatternMs;
+  currentMessage = String(snapshot.currentMessage);
+  lcdLines[0] = String(snapshot.lcdLines[0]);
+  lcdLines[1] = String(snapshot.lcdLines[1]);
+  displayDirty = true;
+  timerDisplayDirty = true;
+
+  // Re-arm software alarm cadence without replaying the state entry action.
+  if (state == State::WAKE_ALARM && wakeAlarmActive) {
+    speakerStop();
+  } else if (historyStateIsRoutineAlarm(state)) {
+    startRepeatingAlarm();
+  }
+  saveProgress();
+  renderLcd();
+
+  if (keepFlashlight && !wakeAlarmActive && !historyStateIsRoutineAlarm(state)) {
+    wakeLight(true);
+  } else if (wakeAlarmActive || historyStateIsRoutineAlarm(state)) {
+    flashlightActive = false;
+  }
+}
+
+void applyUndo() {
+  if (undoHistoryCount == 0) return;
+  AppSnapshot current{};
+  captureAppSnapshot(current);
+  const AppSnapshot previous = popSnapshot(undoHistory, undoHistoryCount);
+  pushSnapshot(redoHistory, redoHistoryCount, current);
+  restoreAppSnapshot(previous);
+  Serial.printf("[history] Undo applied; %u undo / %u redo entries remain.\n",
+                undoHistoryCount, redoHistoryCount);
+}
+
+void applyRedo() {
+  if (redoHistoryCount == 0) return;
+  AppSnapshot current{};
+  captureAppSnapshot(current);
+  const AppSnapshot next = popSnapshot(redoHistory, redoHistoryCount);
+  pushSnapshot(undoHistory, undoHistoryCount, current);
+  restoreAppSnapshot(next);
+  Serial.printf("[history] Redo applied; %u undo / %u redo entries remain.\n",
+                undoHistoryCount, redoHistoryCount);
+}
+
+void restoreHistoryPromptDisplay() {
+  historyPromptActive = false;
+  historyPromptRendering = false;
+  if (currentMessage.length() > 0) showMessage(currentMessage);
+  else setLcdRows(lcdLines[0], lcdLines[1]);
+}
+
+void requestHistoryOperation(HistoryOperation operation) {
+  const bool available = operation == HistoryOperation::UNDO
+                           ? undoHistoryCount > 0 : redoHistoryCount > 0;
+  if (!available) {
+    setLcdRows(operation == HistoryOperation::UNDO ? "NOTHING TO UNDO" : "NOTHING TO REDO",
+               "NO HISTORY AVAILABLE");
+    return;
+  }
+
+  historyPromptOperation = operation;
+  historyPromptActive = true;
+  historyPromptRendering = true;
+  setLcdRows(operation == HistoryOperation::UNDO ? "CONFIRM UNDO?" : "CONFIRM REDO?",
+             "D=YES C=NO");
+  historyPromptRendering = false;
+  Serial.printf("[history] %s requested; waiting for D=confirm or C=cancel.\n",
+                operation == HistoryOperation::UNDO ? "Undo" : "Redo");
+}
+
+void resolveHistoryPrompt(Button button) {
+  if (!historyPromptActive) return;
+  if (button == Button::C) {
+    historyPromptOperation = HistoryOperation::NONE;
+    restoreHistoryPromptDisplay();
+    Serial.println("[history] Operation cancelled.");
+    return;
+  }
+  if (button != Button::D) return;
+
+  const HistoryOperation operation = historyPromptOperation;
+  historyPromptOperation = HistoryOperation::NONE;
+  historyPromptActive = false;
+  if (operation == HistoryOperation::UNDO) applyUndo();
+  else if (operation == HistoryOperation::REDO) applyRedo();
+}
+
+void recordButtonHistory(const AppSnapshot &before, const AppSnapshot &after) {
+  if (!snapshotsDiffer(before, after)) return;
+  pushSnapshot(undoHistory, undoHistoryCount, before);
+  redoHistoryCount = 0;
+}
+
 void resetDailyState(int32_t dateKey) {
+  clearHistory();
+  flashlightActive = false;
+  flashlightStartedMs = 0;
   memset(&saved, 0, sizeof(saved));
   saved.magic = Config::STATE_MAGIC;
   saved.version = Config::STATE_VERSION;
@@ -1109,24 +1425,149 @@ void saveClockFallback() {
 // -----------------------------------------------------------------------------
 // Button handling
 // -----------------------------------------------------------------------------
-Button pollOneButton(ButtonDebouncer &button, Button id) {
-  bool reading = digitalRead(button.pin) == HIGH;
-  uint32_t now = millis();
-  if (reading != button.lastReadingHigh) {
-    button.lastReadingHigh = reading;
+enum class ButtonEdge : uint8_t { NONE, PRESSED, RELEASED };
+
+ButtonEdge updateButtonInput(ButtonInput &button, uint32_t now) {
+  const bool rawPressed = digitalRead(button.pin) == LOW;
+  if (rawPressed != button.lastRawPressed) {
+    button.lastRawPressed = rawPressed;
     button.lastChangeMs = now;
   }
-  if ((now - button.lastChangeMs) >= Config::BUTTON_DEBOUNCE_MS && reading != button.stableHigh) {
-    button.stableHigh = reading;
-    if (!button.stableHigh) return id;
+  if (rawPressed == button.stablePressed ||
+      static_cast<uint32_t>(now - button.lastChangeMs) < Config::BUTTON_DEBOUNCE_MS) {
+    return ButtonEdge::NONE;
   }
-  return Button::NONE;
+
+  button.stablePressed = rawPressed;
+  if (rawPressed) {
+    button.pressedSinceMs = now;
+    button.longGestureFired = false;
+    return ButtonEdge::PRESSED;
+  }
+  return ButtonEdge::RELEASED;
 }
 
-Button readButton() {
-  Button c = pollOneButton(buttonC, Button::C);
-  if (c != Button::NONE) return c;
-  return pollOneButton(buttonD, Button::D);
+bool cdChordCandidate = false;
+bool cdChordAborted = false;
+bool cdChordRedoFired = false;
+uint32_t cdChordStartMs = 0;
+
+InputAction readInputAction() {
+  const uint32_t now = millis();
+  const ButtonEdge cEdge = updateButtonInput(buttonC, now);
+  const ButtonEdge dEdge = updateButtonInput(buttonD, now);
+  const ButtonEdge eEdge = updateButtonInput(buttonE, now);
+
+  // E long press is deliberately checked while the button is still held. A
+  // release after this event never creates a second action.
+  if (buttonE.stablePressed && !buttonE.longGestureFired &&
+      static_cast<uint32_t>(now - buttonE.pressedSinceMs) >= Config::FLASHLIGHT_HOLD_MS) {
+    buttonE.longGestureFired = true;
+    return InputAction::FLASHLIGHT_TOGGLE;
+  }
+
+  const bool cPressed = buttonC.stablePressed;
+  const bool dPressed = buttonD.stablePressed;
+  if (!cdChordCandidate && cPressed && dPressed) {
+    const uint32_t gap = buttonC.pressedSinceMs > buttonD.pressedSinceMs
+                           ? buttonC.pressedSinceMs - buttonD.pressedSinceMs
+                           : buttonD.pressedSinceMs - buttonC.pressedSinceMs;
+    if (gap <= Config::BUTTON_CHORD_WINDOW_MS) {
+      cdChordCandidate = true;
+      cdChordAborted = false;
+      cdChordRedoFired = false;
+      cdChordStartMs = now;
+    }
+  }
+
+  if (cdChordCandidate) {
+    if (!cPressed || !dPressed) cdChordAborted = true;
+    if (cPressed && dPressed && !cdChordAborted && !cdChordRedoFired &&
+        static_cast<uint32_t>(now - cdChordStartMs) >= Config::REDO_CHORD_HOLD_MS) {
+      cdChordRedoFired = true;
+      return InputAction::REDO_REQUEST;
+    }
+    if (!cPressed && !dPressed) {
+      cdChordCandidate = false;
+      cdChordAborted = false;
+      cdChordRedoFired = false;
+    }
+    return InputAction::NONE;
+  }
+
+  // C and D actions are emitted on release. This preserves their existing
+  // meanings while accepting both taps and long single-button holds.
+  if (cEdge == ButtonEdge::RELEASED) return InputAction::C;
+  if (dEdge == ButtonEdge::RELEASED) return InputAction::D;
+
+  if (eEdge == ButtonEdge::RELEASED && !buttonE.longGestureFired) {
+    const uint32_t heldMs = now - buttonE.pressedSinceMs;
+    if (heldMs <= Config::BUTTON_TAP_MAX_MS) return InputAction::UNDO_REQUEST;
+  }
+
+  return InputAction::NONE;
+}
+
+void handleButton(Button button);
+
+void toggleFlashlight() {
+  if (wakeAlarmActive || historyStateIsRoutineAlarm(state)) {
+    setLcdRows("ALARM CONTROLS", "LIGHTS BUSY");
+    Serial.println("[flashlight] Ignored while an alarm owns the relays.");
+    return;
+  }
+
+  flashlightActive = !flashlightActive;
+  flashlightStartedMs = flashlightActive ? millis() : 0;
+  wakeLight(flashlightActive);
+  setLcdRows(flashlightActive ? "FLASHLIGHT ON" : "FLASHLIGHT OFF",
+             flashlightActive ? "AUTO-OFF 10 MIN" : "BOTH RELAYS OFF");
+  Serial.printf("[flashlight] %s (both relays).\n", flashlightActive ? "ON" : "OFF");
+}
+
+void updateFlashlight() {
+  if (!flashlightActive) return;
+  if (static_cast<uint32_t>(millis() - flashlightStartedMs) < Config::FLASHLIGHT_AUTO_OFF_MS) return;
+  flashlightActive = false;
+  flashlightStartedMs = 0;
+  wakeLight(false);
+  Serial.println("[flashlight] Automatic 10-minute shutoff.");
+}
+
+void processButtonCommand(Button button) {
+  if (historyPromptActive) {
+    resolveHistoryPrompt(button);
+    return;
+  }
+
+  AppSnapshot before{};
+  captureAppSnapshot(before);
+  handleButton(button);
+  AppSnapshot after{};
+  captureAppSnapshot(after);
+  recordButtonHistory(before, after);
+}
+
+void processInputAction(InputAction action) {
+  switch (action) {
+    case InputAction::C:
+      processButtonCommand(Button::C);
+      break;
+    case InputAction::D:
+      processButtonCommand(Button::D);
+      break;
+    case InputAction::UNDO_REQUEST:
+      if (!historyPromptActive) requestHistoryOperation(HistoryOperation::UNDO);
+      break;
+    case InputAction::REDO_REQUEST:
+      if (!historyPromptActive) requestHistoryOperation(HistoryOperation::REDO);
+      break;
+    case InputAction::FLASHLIGHT_TOGGLE:
+      if (!historyPromptActive) toggleFlashlight();
+      break;
+    case InputAction::NONE:
+      break;
+  }
 }
 
 // -----------------------------------------------------------------------------
@@ -1247,6 +1688,9 @@ void runAlarmPattern() {
 }
 
 void startRepeatingAlarm() {
+  flashlightActive = false;
+  flashlightStartedMs = 0;
+  wakeLight(false);
   alarmBeepIndex = 0;
   alarmPatternMs = millis() - 170;
   speakerStop();
@@ -1259,6 +1703,8 @@ void stopAllAlarmOutputs() {
 }
 
 void wakeAlarmStart() {
+  flashlightActive = false;
+  flashlightStartedMs = 0;
   wakeAlarmActive = true;
   wakeAlarmStage = 1;
   audioPatternIndex = 0;
@@ -2755,7 +3201,7 @@ void printUartHelp() {
   Serial.println("\n=== DAILY PLAN DEBUG CONSOLE ===");
   Serial.println("help                         Show this command list");
   Serial.println("status                       State, location, progress and memory");
-  Serial.println("buttons                      Explain C/D and diagnostic-only button 3");
+  Serial.println("buttons                      Explain C/D/E gestures and history controls");
   Serial.println("clock                        Show local clock and simulation mode");
   Serial.println("wifi | wifi status           Show Wi-Fi radio, link and shutdown policy");
   Serial.println("wifi on | wifi off           Connect or power down Wi-Fi now");
@@ -2766,7 +3212,8 @@ void printUartHelp() {
   Serial.println("clock real                   Return to NTP/system clock (test progress stays RAM-only)");
   Serial.println("debug reboot                 Discard test state and reboot to saved progress");
   Serial.println("speed <1|2|5|10|30|60|300>   Set clock + countdown speed");
-  Serial.println("button C | button D          Simulate a physical button press");
+  Serial.println("button C | button D          Simulate a physical C/D press");
+  Serial.println("undo | redo                  Request the confirmed history action");
   Serial.println("next                         Finish current timer / jump to next time gate");
   Serial.println("prayers                      Show today's prayer times and completion flags");
   Serial.println("csv reload                   Reload all CSV files from LittleFS root");
@@ -2946,7 +3393,7 @@ void jumpToNextTimeGate() {
   }
   if (isAlarmState()) {
     Serial.println("[next] Acknowledging the active alarm with simulated D.");
-    handleButton(Button::D);
+    processButtonCommand(Button::D);
     return;
   }
   tm local{};
@@ -2963,7 +3410,7 @@ void jumpToNextTimeGate() {
   }
   if (timerMode == TimerMode::COUNT_UP) {
     Serial.println("[next] Completing the current manual step with simulated D press.");
-    handleButton(Button::D);
+    processButtonCommand(Button::D);
     return;
   }
   if (state == State::WAIT_GATE) {
@@ -3035,7 +3482,9 @@ void processUartCommand(String command) {
   } else if (lower == "buttons") {
     Serial.println("D = YES, DONE, CONTINUE or CONFIRM (GPIO 13).");
     Serial.println("C = NO or the alternative answer (GPIO 12).");
-    Serial.println("Button 3 is GPIO 14 and is diagnostic-only.");
+    Serial.println("C or D held alone is accepted on release; C+D held 2 seconds requests redo.");
+    Serial.println("E tap requests undo; E held 3.2 seconds toggles both relay flashlight outputs.");
+    Serial.println("E is also the third input during the startup self-test (GPIO 14).");
     Serial.println("Food: D = I HAVE FOOD; C = I MUST COOK.");
   } else if (lower == "status" || lower == "test") {
     printDebugStatus();
@@ -3095,11 +3544,15 @@ void processUartCommand(String command) {
   } else if (lower == "button c" || lower == "press c") {
     debugSessionActive = true;
     Serial.println("[button] Simulated C press.");
-    handleButton(Button::C);
+    processButtonCommand(Button::C);
   } else if (lower == "button d" || lower == "press d") {
     debugSessionActive = true;
     Serial.println("[button] Simulated D press.");
-    handleButton(Button::D);
+    processButtonCommand(Button::D);
+  } else if (lower == "undo") {
+    requestHistoryOperation(HistoryOperation::UNDO);
+  } else if (lower == "redo") {
+    requestHistoryOperation(HistoryOperation::REDO);
   } else if (lower == "next") {
     debugSessionActive = true;
     jumpToNextTimeGate();
@@ -3909,7 +4362,7 @@ void setupHardware() {
 
   pinMode(Config::BUTTON_C, INPUT_PULLUP);
   pinMode(Config::BUTTON_D, INPUT_PULLUP);
-  pinMode(Config::BUTTON_3, INPUT_PULLUP);
+  pinMode(Config::BUTTON_E, INPUT_PULLUP);
 
   lcd.begin(16, 2);
   if (!pwmAttachPin(Config::LCD_CONTRAST, LCD_PWM_CHANNEL, Config::LCD_PWM_HZ, Config::LCD_PWM_BITS)) {
@@ -3932,7 +4385,7 @@ void setupFilesystem() {
   prayerTimes.load();
 }
 
-enum class DiagnosticKey : uint8_t { NONE, C, D, THIRD };
+enum class DiagnosticKey : uint8_t { NONE, C, D, E };
 
 struct DiagnosticResults {
   uint8_t passed = 0;
@@ -3940,42 +4393,75 @@ struct DiagnosticResults {
   uint8_t skipped = 0;
 };
 
-DiagnosticKey currentlyPressedDiagnosticKey() {
-  if (digitalRead(Config::BUTTON_C) == LOW) return DiagnosticKey::C;
-  if (digitalRead(Config::BUTTON_D) == LOW) return DiagnosticKey::D;
-  if (digitalRead(Config::BUTTON_3) == LOW) return DiagnosticKey::THIRD;
+uint8_t diagnosticPressedMask() {
+  uint8_t mask = 0;
+  if (digitalRead(Config::BUTTON_C) == LOW) mask |= 0x01;
+  if (digitalRead(Config::BUTTON_D) == LOW) mask |= 0x02;
+  if (digitalRead(Config::BUTTON_E) == LOW) mask |= 0x04;
+  return mask;
+}
+
+uint8_t diagnosticBitCount(uint8_t mask) {
+  return static_cast<uint8_t>((mask & 0x01 ? 1 : 0) +
+                              (mask & 0x02 ? 1 : 0) +
+                              (mask & 0x04 ? 1 : 0));
+}
+
+DiagnosticKey diagnosticKeyFromMask(uint8_t mask) {
+  if (mask == 0x01) return DiagnosticKey::C;
+  if (mask == 0x02) return DiagnosticKey::D;
+  if (mask == 0x04) return DiagnosticKey::E;
   return DiagnosticKey::NONE;
+}
+
+const char *diagnosticKeyLabel(DiagnosticKey key) {
+  switch (key) {
+    case DiagnosticKey::C: return "C";
+    case DiagnosticKey::D: return "D";
+    case DiagnosticKey::E: return "E";
+    default: return "NONE";
+  }
 }
 
 uint8_t diagnosticPin(DiagnosticKey key) {
   switch (key) {
     case DiagnosticKey::C: return Config::BUTTON_C;
     case DiagnosticKey::D: return Config::BUTTON_D;
-    case DiagnosticKey::THIRD: return Config::BUTTON_3;
+    case DiagnosticKey::E: return Config::BUTTON_E;
     default: return 0;
   }
 }
 
-// Wait for a debounced physical press, then require release before returning.
-// A timeout of zero means wait indefinitely.
+// Wait for one debounced button gesture and require all buttons to be released
+// before returning. Simultaneous buttons are rejected rather than being
+// interpreted as whichever GPIO happens to be checked first.
 DiagnosticKey waitForDiagnosticKey(uint32_t timeoutMs) {
   const uint32_t started = millis();
-  DiagnosticKey candidate = DiagnosticKey::NONE;
-  uint32_t candidateSince = 0;
+  uint8_t candidateMask = diagnosticPressedMask();
+  uint8_t stableMask = candidateMask;
+  uint32_t candidateSince = millis();
+  DiagnosticKey activeKey = diagnosticKeyFromMask(stableMask);
+  if (diagnosticBitCount(stableMask) > 1) activeKey = DiagnosticKey::NONE;
 
   while (timeoutMs == 0 || static_cast<uint32_t>(millis() - started) < timeoutMs) {
-    const DiagnosticKey reading = currentlyPressedDiagnosticKey();
+    const uint32_t now = millis();
+    const uint8_t readingMask = diagnosticPressedMask();
 
-    if (reading == DiagnosticKey::NONE) {
-      candidate = DiagnosticKey::NONE;
-    } else if (reading != candidate) {
-      candidate = reading;
-      candidateSince = millis();
-    } else if (static_cast<uint32_t>(millis() - candidateSince) >= Config::BUTTON_DEBOUNCE_MS) {
-      const uint8_t pin = diagnosticPin(candidate);
-      while (digitalRead(pin) == LOW) delay(2);
-      delay(Config::BUTTON_DEBOUNCE_MS);
-      return candidate;
+    if (readingMask != candidateMask) {
+      candidateMask = readingMask;
+      candidateSince = now;
+    } else if (static_cast<uint32_t>(now - candidateSince) >= Config::BUTTON_DEBOUNCE_MS &&
+               stableMask != candidateMask) {
+      stableMask = candidateMask;
+      if (stableMask == 0) {
+        if (activeKey != DiagnosticKey::NONE) return activeKey;
+      } else if (diagnosticBitCount(stableMask) == 1) {
+        activeKey = diagnosticKeyFromMask(stableMask);
+      } else {
+        activeKey = DiagnosticKey::NONE;
+        setLcdRows("ONE BUTTON ONLY", "RELEASE ALL");
+        Serial.println("[test] Multiple buttons detected; release all buttons and try again.");
+      }
     }
 
     delay(2);
@@ -3985,10 +4471,10 @@ DiagnosticKey waitForDiagnosticKey(uint32_t timeoutMs) {
 
 void waitForDiagnosticButtonsReleased() {
   bool warningShown = false;
-  while (currentlyPressedDiagnosticKey() != DiagnosticKey::NONE) {
+  while (diagnosticPressedMask() != 0) {
     if (!warningShown) {
       setLcdRows("RELEASE BUTTONS", "THEN CONTINUE");
-      Serial.println("[test] A button is held. Release all three buttons to continue.");
+      Serial.println("[test] A button is held. Release C, D and E before continuing.");
       warningShown = true;
     }
     delay(10);
@@ -4016,6 +4502,7 @@ void runPhysicalButtonDiagnostic(DiagnosticResults &results,
                                  DiagnosticKey expected,
                                  const char *label,
                                  uint8_t pin) {
+  waitForDiagnosticButtonsReleased();
   const uint32_t timeoutMs = 15000;
   const uint32_t started = millis();
   const String prompt = String("PRESS BUTTON ") + label;
@@ -4039,8 +4526,7 @@ void runPhysicalButtonDiagnostic(DiagnosticResults &results,
 
     Serial.printf("[test] Wrong input: expected %s GPIO %u, received %s GPIO %u.\n",
                   label, pin,
-                  pressed == DiagnosticKey::C ? "C" :
-                  pressed == DiagnosticKey::D ? "D" : "3",
+                  diagnosticKeyLabel(pressed),
                   diagnosticPin(pressed));
     setLcdRows("WRONG BUTTON", "TRY AGAIN");
     delay(500);
@@ -4053,15 +4539,16 @@ void runPhysicalButtonDiagnostic(DiagnosticResults &results,
 }
 
 void recordManualDiagnostic(DiagnosticResults &results, const char *label) {
-  setLcdRows(label, "D=OK C=NO 3=SKP");
-  Serial.printf("[test] %s: press D=pass, C=fail, GPIO14=skip (30 s).\n", label);
+  waitForDiagnosticButtonsReleased();
+  setLcdRows(label, "D=PASS C=FAIL E=SKIP");
+  Serial.printf("[test] %s: press D=pass, C=fail, E=skip (30 s).\n", label);
 
   const DiagnosticKey choice = waitForDiagnosticKey(30000);
   if (choice == DiagnosticKey::D) {
     recordDiagnostic(results, true, label);
   } else if (choice == DiagnosticKey::C) {
     recordDiagnostic(results, false, label);
-  } else if (choice == DiagnosticKey::THIRD) {
+  } else if (choice == DiagnosticKey::E) {
     recordSkippedDiagnostic(results, label);
   } else {
     recordDiagnostic(results, false, label);
@@ -4074,14 +4561,14 @@ void runStartupSystemTest() {
   DiagnosticResults results;
 
   waitForDiagnosticButtonsReleased();
-  setLcdRows("SYSTEM TEST?", "D=RUN C=SKIP");
-  Serial.println("\n[test] Startup hardware diagnostic is ready. Press D to run or C to skip.");
+  setLcdRows("RUN SELF TEST?", "D=RUN C=SKIP");
+  Serial.println("\n[test] Startup self-test is ready. Press D to run or C to skip.");
   Serial.println("[test] This prompt appears before Wi-Fi/NTP setup.");
 
   DiagnosticKey choice = DiagnosticKey::NONE;
   while (choice != DiagnosticKey::D && choice != DiagnosticKey::C) {
     choice = waitForDiagnosticKey(0);
-    if (choice == DiagnosticKey::THIRD) {
+    if (choice == DiagnosticKey::E) {
       setLcdRows("USE C OR D", "D=RUN C=SKIP");
     }
   }
@@ -4097,7 +4584,7 @@ void runStartupSystemTest() {
   // 1. Verify all three physical button inputs by their actual GPIO.
   runPhysicalButtonDiagnostic(results, DiagnosticKey::C, "C", Config::BUTTON_C);
   runPhysicalButtonDiagnostic(results, DiagnosticKey::D, "D", Config::BUTTON_D);
-  runPhysicalButtonDiagnostic(results, DiagnosticKey::THIRD, "3", Config::BUTTON_3);
+  runPhysicalButtonDiagnostic(results, DiagnosticKey::E, "E", Config::BUTTON_E);
 
   // 2. LCD character and row-position test. Each row is exactly 16 characters.
   setLcdRows("0123456789ABCDEF", "abcdefghijklmnop");
@@ -4181,12 +4668,13 @@ void runStartupSystemTest() {
   recordManualDiagnostic(results, "AUDIO HEARD?");
 
   // 6. Relay test is separately confirmed because it energizes connected loads.
-  setLcdRows("RELAY TEST?", "D=RUN C=SKIP");
+  waitForDiagnosticButtonsReleased();
+  setLcdRows("RELAY TEST?", "D=RUN C/E=SKIP");
   Serial.println("[test] Relay test will energize left/right relay outputs separately and together.");
   choice = DiagnosticKey::NONE;
   while (choice != DiagnosticKey::D &&
          choice != DiagnosticKey::C &&
-         choice != DiagnosticKey::THIRD) {
+         choice != DiagnosticKey::E) {
     choice = waitForDiagnosticKey(0);
   }
 
@@ -4303,8 +4791,8 @@ void setup() {
   }
 
   Serial.println("\nDaily Plan Assistant V4 firmware initialized.");
-  Serial.printf("Buttons: C=GPIO %u, D=GPIO %u, 3=GPIO %u (diagnostic-only)\n",
-                Config::BUTTON_C, Config::BUTTON_D, Config::BUTTON_3);
+  Serial.printf("Buttons: C=GPIO %u, D=GPIO %u, E=GPIO %u (undo/flashlight + self-test)\n",
+                Config::BUTTON_C, Config::BUTTON_D, Config::BUTTON_E);
   Serial.printf("Wake relays: GPIO %u + GPIO %u (active LOW, parallel control)\n",
                 Config::RELAY_LEFT, Config::RELAY_RIGHT);
   Serial.printf("Audio tone output: GPIO %u\n", Config::SPEAKER);
@@ -4320,14 +4808,16 @@ void setup() {
 
 void loop() {
   serviceUartConsole();
-  Button button = readButton();
-  if (button != Button::NONE) {
+  const InputAction inputAction = readInputAction();
+  if (inputAction != InputAction::NONE) {
     if (uartScreenTrace) {
-      const char *label = button == Button::C ? "C" : "D";
-      const uint8_t pin = button == Button::C ? Config::BUTTON_C : Config::BUTTON_D;
-      Serial.printf("[BUTTON] Physical %s pressed (GPIO %u).\n", label, pin);
+      const char *label = inputAction == InputAction::C ? "C" :
+                          inputAction == InputAction::D ? "D" :
+                          inputAction == InputAction::UNDO_REQUEST ? "E/UNDO" :
+                          inputAction == InputAction::REDO_REQUEST ? "C+D/REDO" : "E/FLASHLIGHT";
+      Serial.printf("[BUTTON] Gesture %s.\n", label);
     }
-    handleButton(button);
+    processInputAction(inputAction);
   }
 
   if (state == State::WAKE_ALARM) updateWakeAlarm();
@@ -4335,6 +4825,7 @@ void loop() {
            state == State::CALL_ALARM || state == State::GYM_ALARM) runAlarmPattern();
   updateTimer();
   updateTimerAndClock();
+  updateFlashlight();
   refreshDisplayIfNeeded();
 
   // Work-over message: remain visible briefly before going to gym/library.
@@ -4346,7 +4837,7 @@ void loop() {
 
   // The relay outputs and amplifier tone output must never be left enabled while idle.
   if (state == State::SLEEP_SCREEN || state == State::START_PROMPT || state == State::RESUME_PROMPT) {
-    if (!wakeAlarmActive && !debugRelayPulseActive) {
+    if (!wakeAlarmActive && !debugRelayPulseActive && !flashlightActive) {
       wakeLight(false);
       if (!debugToneActive && !debugDididiActive) speakerStop();
     }

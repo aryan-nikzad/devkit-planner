@@ -12,12 +12,12 @@ Firmware for the V4 Daily Plan Assistant on an ESP32-S3-WROOM-1-N16R8 board.
 | LCD contrast | 4 | Active-LOW 36 kHz PWM, 10-bit, default 60% |
 | Button C | 12 | `INPUT_PULLUP`, pressed = LOW |
 | Button D | 13 | `INPUT_PULLUP`, pressed = LOW |
-| Button 3 | 14 | `INPUT_PULLUP`, pressed = LOW; hardware diagnostics only |
+| Button E | 14 | `INPUT_PULLUP`, pressed = LOW; undo/flashlight gestures and startup self-test |
 | Audio / amplifier AUX | 1 | PWM tone output; amplifier input only |
 | Wake relay left | 2 | Active LOW |
 | Wake relay right | 42 | Active LOW; driven at the same time as left |
 
-During normal operation, both wake relays are driven together. The startup diagnostic can test each output separately. Button 3 on GPIO 14 is checked by the diagnostic but is not yet assigned a daily-plan action. Keep relay loads safe before approving a relay test.
+During normal operation, both wake relays are driven together. C and D retain their existing single-press meanings and also work when held. Holding C+D together for 2 seconds requests redo. A short E press requests undo; holding E for 3.2 seconds toggles both relays as a flashlight, with a 10-minute automatic shutoff. Undo and redo require D confirmation or C cancellation. The startup self-test checks E as the third physical input and uses fresh press/release cycles so held or simultaneous buttons cannot silently select a step.
 
 ### Amplifier startup-noise prevention
 
@@ -67,7 +67,7 @@ Open the serial monitor at **115200 baud**. Enter one command per line. The cons
 | Command | Purpose |
 |---|---|
 | `help` | Show all commands |
-| `buttons` | Explain C/D daily-plan meanings and identify GPIO 14 as diagnostic-only |
+| `buttons` | Explain C/D/E meanings, gestures and history controls |
 | `status` | Current state, location, progress flags, counters, memory and debug mode |
 | `clock` | Show local date/time, clock source and speed |
 | `prayers` | Show today's Fajr, Dhuhr and Maghrib times, plus arrived/done state |
@@ -113,14 +113,14 @@ At every boot, immediately after hardware/preferences initialization and before 
 
 The comprehensive diagnostic checks:
 
-1. Physical button C on GPIO 12, button D on GPIO 13, and diagnostic-only button 3 on GPIO 14. Each input must be pressed separately; each check has a 15-second timeout.
+1. Physical button C on GPIO 12, button D on GPIO 13, and button E on GPIO 14. Each input must be pressed separately and released; simultaneous inputs are rejected and each check has a 15-second timeout.
 2. LCD text across both rows, including digits, lowercase, uppercase, punctuation, and the final character position.
 3. LCD contrast PWM at 15%, 30%, 45%, 60%, 75%, 90%, and 100%, then restores the configured 60%.
 4. Backlight direct ON/OFF and PWM levels of 15%, 40%, 70%, and 100%, then restores direct ON.
 5. The configured DIDIDI audio pattern at the configured frequency and guarded volume.
 6. Left relay (three 250 ms flashes), a 500 ms gap, right relay (three 250 ms flashes), then both relays together (two flashes). The relay phase has its own confirmation prompt because it energizes connected loads.
 
-For visual and audible checks, press D to mark the result good, C to mark it failed, or GPIO 14 to skip that manual confirmation. A lack of confirmation is recorded as a failure. The final LCD/UART summary reports passed, failed, and skipped checks. The diagnostic restores normal contrast, backlight, speaker, and relay states before handing control to the daily planner.
+For visual and audible checks, press D to mark the result good, C to mark it failed, or E (GPIO 14) to skip that manual confirmation. A lack of confirmation is recorded as a failure. The final LCD/UART summary reports passed, failed, and skipped checks. The diagnostic restores normal contrast, backlight, speaker, and relay states before handing control to the daily planner.
 
 The hardware has no feedback sensors for LCD visibility, contrast quality, backlight output, speaker audibility, or relay contact movement. Those checks require visual/audible inspection and user confirmation; the firmware verifies GPIO input and output sequencing, not the physical result.
 

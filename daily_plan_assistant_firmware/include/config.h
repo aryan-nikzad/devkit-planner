@@ -20,8 +20,15 @@ constexpr uint8_t LCD_BACKLIGHT_PERCENT = 100;
 // Buttons are wired GPIO -> button -> GND (active LOW).
 constexpr uint8_t BUTTON_C = 12;  // Daily-plan alternative / NO.
 constexpr uint8_t BUTTON_D = 13;  // Daily-plan YES / DONE / CONTINUE.
-constexpr uint8_t BUTTON_3 = 14;  // Hardware diagnostics only; not mapped to routine actions.
+constexpr uint8_t BUTTON_E = 14;  // Extra control button; diagnostics plus undo/flashlight gestures.
+constexpr uint8_t BUTTON_3 = BUTTON_E; // Backward-compatible name used by older diagnostics text.
 constexpr uint16_t BUTTON_DEBOUNCE_MS = 35;
+constexpr uint16_t BUTTON_CHORD_WINDOW_MS = 180;
+constexpr uint16_t BUTTON_TAP_MAX_MS = 650;
+constexpr uint16_t REDO_CHORD_HOLD_MS = 2000;
+constexpr uint16_t FLASHLIGHT_HOLD_MS = 3200;
+constexpr uint32_t FLASHLIGHT_AUTO_OFF_MS = 10UL * 60UL * 1000UL;
+constexpr uint8_t HISTORY_CAPACITY = 24;
 
 // Both relays are active LOW and are driven together as redundant wake-light outputs.
 constexpr uint8_t RELAY_LEFT = 2;
