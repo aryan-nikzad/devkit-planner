@@ -18,16 +18,19 @@ constexpr uint32_t LCD_BACKLIGHT_PWM_HZ = 5000;
 constexpr uint8_t LCD_BACKLIGHT_PERCENT = 100;
 
 // TTP223 touch-module outputs are LOW at rest and HIGH while touched.
-constexpr uint8_t BUTTON_C = 12;  // Daily-plan alternative / NO.
-constexpr uint8_t BUTTON_D = 13;  // Daily-plan YES / DONE / CONTINUE.
-constexpr uint8_t BUTTON_E = 14;  // Extra control button; diagnostics plus undo/flashlight gestures.
+constexpr uint8_t BUTTON_Y = 12;  // Yes / main action.
+constexpr uint8_t BUTTON_Z = 13;  // No / alternate / back.
+constexpr uint8_t BUTTON_CTRL = 14; // Ctrl/navigation and torch modifier.
+constexpr uint8_t BUTTON_C = BUTTON_Z; // Legacy C/no name.
+constexpr uint8_t BUTTON_D = BUTTON_Y; // Legacy D/yes name.
+constexpr uint8_t BUTTON_E = BUTTON_CTRL; // Legacy name.
 constexpr uint8_t BUTTON_ACTIVE_LEVEL = HIGH;
 constexpr uint8_t BUTTON_3 = BUTTON_E; // Backward-compatible name used by older diagnostics text.
 constexpr uint16_t BUTTON_DEBOUNCE_MS = 35;
 constexpr uint16_t BUTTON_CHORD_WINDOW_MS = 180;
 constexpr uint16_t BUTTON_TAP_MAX_MS = 650;
 constexpr uint16_t REDO_CHORD_HOLD_MS = 2000;
-constexpr uint16_t FLASHLIGHT_HOLD_MS = 3200;
+constexpr uint16_t FLASHLIGHT_HOLD_MS = 5000;
 constexpr uint32_t FLASHLIGHT_AUTO_OFF_MS = 10UL * 60UL * 1000UL;
 constexpr uint8_t HISTORY_CAPACITY = 24;
 
@@ -40,7 +43,7 @@ constexpr uint8_t SPEAKER = 1;
 constexpr uint8_t SPEAKER_PWM_BITS = 10;
 constexpr uint8_t SPEAKER_VOLUME_PERCENT = 30; // Default AUX input amplitude; adjustable from UART.
 constexpr bool AUDIO_SAFEGUARD_DEFAULT = true; // Enabled by default and persisted in Preferences.
-constexpr uint8_t AUDIO_SAFEGUARD_MAX_PERCENT = 30;
+constexpr uint8_t AUDIO_SAFEGUARD_MAX_PERCENT = 1;
 constexpr uint16_t DIDIDI_FREQUENCY_HZ = 1600;
 constexpr uint16_t DIDIDI_REPEAT_COUNT = 12;
 constexpr uint16_t DIDIDI_TONE_MS = 100;

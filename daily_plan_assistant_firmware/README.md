@@ -2,6 +2,14 @@
 
 Firmware for the V4 Daily Plan Assistant on an ESP32-S3-WROOM-1-N16R8 board.
 
+## Agent workflow notes
+
+- Work from `daily_plan_assistant_firmware/` and inspect `src/main.cpp` plus `include/config.h` before editing.
+- Use `pio run` for a fast compile check; do not commit `.pio/` build output.
+- Keep hardware pin definitions, persistent Preferences keys, UART commands, and README behavior notes synchronized.
+- Prefer small changes in the existing state machine and button/display helpers instead of adding parallel subsystems.
+- After firmware changes, run `git diff --check`, then flash with `pio upload` and automatic port detection when the device is connected.
+
 ## Hardware configuration
 
 | Function | GPIO | Configuration |
@@ -10,14 +18,14 @@ Firmware for the V4 Daily Plan Assistant on an ESP32-S3-WROOM-1-N16R8 board.
 | LCD D4–D7 | 16 / 15 / 7 / 6 | 4-bit interface |
 | LCD backlight | 5 | Active LOW: GPIO LOW = ON, GPIO HIGH = OFF; default direct ON; optional PWM at 5 kHz / 10-bit |
 | LCD contrast | 4 | Active-LOW 36 kHz PWM, 10-bit, default 60% |
-| Button C | 12 | `INPUT_PULLUP`, pressed = LOW |
-| Button D | 13 | `INPUT_PULLUP`, pressed = LOW |
-| Button E | 14 | `INPUT_PULLUP`, pressed = LOW; undo/flashlight gestures and startup self-test |
+| Button Y | 12 | Yes / main action |
+| Button Z | 13 | No / alternate / back |
+| Button Ctrl | 14 | Modifier; Ctrl+Z undo, Ctrl+Y redo, hold 5 seconds for torch |
 | Audio / amplifier AUX | 1 | PWM tone output; amplifier input only |
 | Wake relay left | 2 | Active LOW |
 | Wake relay right | 42 | Active LOW; driven at the same time as left |
 
-During normal operation, both wake relays are driven together. C and D retain their existing single-press meanings and also work when held. Holding C+D together for 2 seconds requests redo. A short E press requests undo; holding E for 3.2 seconds toggles both relays as a flashlight, with a 10-minute automatic shutoff. Undo and redo require D confirmation or C cancellation. The startup self-test checks E as the third physical input and uses fresh press/release cycles so held or simultaneous buttons cannot silently select a step.
+During normal operation, Y is yes/done/main and Z is no/alternate/back. Ctrl+Z requests undo and Ctrl+Y requests redo; holding Ctrl for 5 seconds toggles both relay outputs as a torch. If a future menu needs tab navigation, Ctrl alone acts as Tab, Y as OK/yes, and Z as Back. The persistent night guard is enabled by default and limits effective audio output to 1%.
 
 ### Amplifier startup-noise prevention
 
@@ -194,7 +202,7 @@ The serial console now behaves like a small interactive terminal at 115200 baud:
 
 Command history is held in RAM and is cleared on reset. The line editor recognizes ANSI/VT100 arrow-key sequences (CSI and SS3 forms). Use a terminal monitor that forwards those sequences, such as PlatformIO Device Monitor.
 
-The `buttons` command prints the global button rules. D means yes/done/continue and C means no/alternate answer. The food question follows that same rule: D means food is already available; C means cooking is required.
+The `buttons` command prints the global button rules. Y means yes/done/continue and Z means no/alternate/back. The food question follows that same rule: Y means food is already available; Z means cooking is required.
 
 ## LCD wording (V3 update)
 

@@ -435,6 +435,10 @@ uint8_t lcdBacklightPercent = Config::LCD_BACKLIGHT_PERCENT;
 LcdBacklightMode lcdBacklightMode = LcdBacklightMode::ON;
 bool lcdBacklightPwmAttached = false;
 uint32_t lcdBacklightFrequency = Config::LCD_BACKLIGHT_PWM_HZ;
+bool setLcdBacklightMode(LcdBacklightMode mode);
+constexpr uint32_t LCD_IDLE_TIMEOUT_MS = 15000;
+uint32_t lastUserActivityMs = 0;
+bool lcdIdleOff = false;
 
 // Button input and gesture state. TTP223 outputs are active HIGH.
 struct ButtonInput {
@@ -683,6 +687,14 @@ String fitLcdLine(String value) {
 }
 
 void renderLcd() {
+  const bool passiveProgress = timerMode != TimerMode::NONE ||
+                               (state == State::SLEEP_SCREEN) ||
+                               (state == State::START_PROMPT && startWindowCountdown);
+  if (lcdIdleOff && !passiveProgress) {
+    setLcdBacklightMode(LcdBacklightMode::ON);
+    lcdIdleOff = false;
+  }
+  if (!passiveProgress) lastUserActivityMs = millis();
   lcd.setCursor(0, 0);
   lcd.print(fitLcdLine(lcdLines[0]));
   lcd.setCursor(0, 1);
@@ -696,6 +708,13 @@ void setLcdRows(const String &first, const String &second) {
   lcdLines[1] = second;
   displayDirty = true;
   renderLcd();
+}
+
+void serviceBacklightIdle() {
+  if (!lcdIdleOff && static_cast<uint32_t>(millis() - lastUserActivityMs) >= LCD_IDLE_TIMEOUT_MS) {
+    setLcdBacklightMode(LcdBacklightMode::OFF);
+    lcdIdleOff = true;
+  }
 }
 
 String firstNumberIn(const String &text) {
@@ -1458,9 +1477,9 @@ uint32_t cdChordStartMs = 0;
 
 InputAction readInputAction() {
   const uint32_t now = millis();
-  const ButtonEdge cEdge = updateButtonInput(buttonC, now);
-  const ButtonEdge dEdge = updateButtonInput(buttonD, now);
-  const ButtonEdge eEdge = updateButtonInput(buttonE, now);
+  const ButtonEdge zEdge = updateButtonInput(buttonC, now);
+  const ButtonEdge yEdge = updateButtonInput(buttonD, now);
+  const ButtonEdge ctrlEdge = updateButtonInput(buttonE, now);
 
   // E long press is deliberately checked while the button is still held. A
   // release after this event never creates a second action.
@@ -1470,44 +1489,12 @@ InputAction readInputAction() {
     return InputAction::FLASHLIGHT_TOGGLE;
   }
 
-  const bool cPressed = buttonC.stablePressed;
-  const bool dPressed = buttonD.stablePressed;
-  if (!cdChordCandidate && cPressed && dPressed) {
-    const uint32_t gap = buttonC.pressedSinceMs > buttonD.pressedSinceMs
-                           ? buttonC.pressedSinceMs - buttonD.pressedSinceMs
-                           : buttonD.pressedSinceMs - buttonC.pressedSinceMs;
-    if (gap <= Config::BUTTON_CHORD_WINDOW_MS) {
-      cdChordCandidate = true;
-      cdChordAborted = false;
-      cdChordRedoFired = false;
-      cdChordStartMs = now;
-    }
-  }
-
-  if (cdChordCandidate) {
-    if (!cPressed || !dPressed) cdChordAborted = true;
-    if (cPressed && dPressed && !cdChordAborted && !cdChordRedoFired &&
-        static_cast<uint32_t>(now - cdChordStartMs) >= Config::REDO_CHORD_HOLD_MS) {
-      cdChordRedoFired = true;
-      return InputAction::REDO_REQUEST;
-    }
-    if (!cPressed && !dPressed) {
-      cdChordCandidate = false;
-      cdChordAborted = false;
-      cdChordRedoFired = false;
-    }
-    return InputAction::NONE;
-  }
-
-  // C and D actions are emitted on release. This preserves their existing
-  // meanings while accepting both taps and long single-button holds.
-  if (cEdge == ButtonEdge::RELEASED) return InputAction::C;
-  if (dEdge == ButtonEdge::RELEASED) return InputAction::D;
-
-  if (eEdge == ButtonEdge::RELEASED && !buttonE.longGestureFired) {
-    const uint32_t heldMs = now - buttonE.pressedSinceMs;
-    if (heldMs <= Config::BUTTON_TAP_MAX_MS) return InputAction::UNDO_REQUEST;
-  }
+  const bool ctrlPressed = buttonE.stablePressed;
+  if (ctrlPressed && zEdge == ButtonEdge::RELEASED) return InputAction::UNDO_REQUEST;
+  if (ctrlPressed && yEdge == ButtonEdge::RELEASED) return InputAction::REDO_REQUEST;
+  if (!ctrlPressed && zEdge == ButtonEdge::RELEASED) return InputAction::C;
+  if (!ctrlPressed && yEdge == ButtonEdge::RELEASED) return InputAction::D;
+  (void)ctrlEdge;
 
   return InputAction::NONE;
 }
@@ -3227,7 +3214,8 @@ void printUartHelp() {
   Serial.println("contrast hz <1000-40000>     Set contrast PWM frequency");
   Serial.println("backlight <pwm|on|off|0-100> Set backlight mode / PWM brightness");
   Serial.println("backlight hz <500-30000>     Set backlight PWM frequency");
-  Serial.println("audio safeguard [on|off]     Persistently cap ALL audio output at 30%");
+  Serial.println("night guard [on|off]         Persistently cap ALL audio output at 1% (default ON)");
+  Serial.println("night guard on|off           Persistently cap audio at 1% (default ON)");
   Serial.println("volume <0-100>               Set speaker/AUX signal amplitude");
   Serial.println("beep [hz] [ms] [volume]      Play one test tone; optional volume 0-100");
   Serial.println("dididi [count] [tone_ms] [short_pause_ms] [volume] [freq_hz] [long_every] [long_pause_ms]");
@@ -3484,12 +3472,10 @@ void processUartCommand(String command) {
   } else if (lower == "wifi shutdown off") {
     setWifiAutoShutdown(false);
   } else if (lower == "buttons") {
-    Serial.println("D = YES, DONE, CONTINUE or CONFIRM (GPIO 13).");
-    Serial.println("C = NO or the alternative answer (GPIO 12).");
-    Serial.println("C or D held alone is accepted on release; C+D held 2 seconds requests redo.");
-    Serial.println("E tap requests undo; E held 3.2 seconds toggles both relay flashlight outputs.");
-    Serial.println("E is also the third input during the startup self-test (GPIO 14).");
-    Serial.println("Food: D = I HAVE FOOD; C = I MUST COOK.");
+    Serial.println("Y = YES/DONE/CONTINUE (GPIO 12); Z = NO/ALT/BACK (GPIO 13).");
+    Serial.println("Ctrl=GPIO 14; Ctrl+Z undo; Ctrl+Y redo; hold Ctrl 5s=torch.");
+    Serial.println("Future tab-like menus: Ctrl=Tab, Y=OK, Z=Back.");
+    Serial.println("Food: Y = I HAVE FOOD; Z = I MUST COOK.");
   } else if (lower == "status" || lower == "test") {
     printDebugStatus();
   } else if (lower == "clock") {
@@ -4229,6 +4215,73 @@ Button waitForBootRetryChoice(const char *topic, const char *lcdTitle) {
   }
 }
 
+bool selectManualClock() {
+  tm value{};
+  time_t current = time(nullptr);
+  if (current > 1767225600) localtime_r(&current, &value);
+  else { value.tm_year = 127; value.tm_mon = 0; value.tm_mday = 1; value.tm_hour = 14; value.tm_min = 0; }
+  uint8_t field = 0;
+  bool editing = false;
+  const uint8_t fieldCount = 6;
+  auto draw = [&]() {
+    char row1[17];
+    snprintf(row1, sizeof(row1), "%04u-%02u-%02u",
+             static_cast<unsigned>(value.tm_year + 1900),
+             static_cast<unsigned>(value.tm_mon + 1),
+             static_cast<unsigned>(value.tm_mday));
+    char row2[17];
+    snprintf(row2, sizeof(row2), "%02d:%02d%s", value.tm_hour, value.tm_min,
+             field == 5 ? " DONE" : "");
+    String marker = field == 0 ? "^" : field == 1 ? " ^" : field == 2 ? "  ^" :
+                    field == 3 ? "       ^" : field == 4 ? "    ^" : "       ^";
+    setLcdRows(row1, row2 + String(" ") + marker);
+    Serial.printf("[clock] Manual %04d-%02d-%02d %02d:%02d field=%u %s\n",
+                  value.tm_year + 1900, value.tm_mon + 1, value.tm_mday,
+                  value.tm_hour, value.tm_min, field, editing ? "editing" : "selected");
+  };
+  draw();
+  for (;;) {
+    if (isButtonPressed(Config::BUTTON_CTRL)) {
+      delay(Config::BUTTON_DEBOUNCE_MS);
+      if (isButtonPressed(Config::BUTTON_CTRL)) {
+        while (isButtonPressed(Config::BUTTON_CTRL)) delay(5);
+        if (!editing) field = static_cast<uint8_t>((field + 1) % fieldCount);
+        draw();
+      }
+    } else if (isButtonPressed(Config::BUTTON_Z)) {
+      delay(Config::BUTTON_DEBOUNCE_MS);
+      if (isButtonPressed(Config::BUTTON_Z)) {
+        while (isButtonPressed(Config::BUTTON_Z)) delay(5);
+        if (editing) {
+          if (field == 0) value.tm_year = 126 + ((value.tm_year - 126 + 1) % 25);
+          else if (field == 1) value.tm_mon = (value.tm_mon + 1) % 12;
+          else if (field == 2) value.tm_mday = (value.tm_mday % 31) + 1;
+          else if (field == 3) value.tm_hour = (value.tm_hour + 1) % 24;
+          else if (field == 4) value.tm_min = (value.tm_min + 1) % 60;
+        }
+        draw();
+      }
+    } else if (isButtonPressed(Config::BUTTON_Y)) {
+      delay(Config::BUTTON_DEBOUNCE_MS);
+      if (isButtonPressed(Config::BUTTON_Y)) {
+        while (isButtonPressed(Config::BUTTON_Y)) delay(5);
+        if (field == fieldCount - 1 && !editing) {
+          value.tm_sec = 0; value.tm_isdst = -1;
+          time_t epoch = mktime(&value);
+          if (epoch > 0) {
+            timeval tv{}; tv.tv_sec = epoch; settimeofday(&tv, nullptr);
+            clockReady = true;
+            Serial.println("[clock] Manual time saved.");
+            return true;
+          }
+        } else editing = !editing;
+        draw();
+      }
+    }
+    delay(5);
+  }
+}
+
 bool connectWifiWithUserRetry() {
   WiFi.mode(WIFI_STA);
   WiFi.setHostname(Config::WIFI_HOSTNAME);
@@ -4329,11 +4382,15 @@ void initializeClockAndNetwork() {
 
   if (strlen(WIFI_SSID) == 0) {
     Serial.println("[wifi] No credentials configured; network setup skipped.");
+    tm local{};
+    if (!getLocalTimeSafe(local)) selectManualClock();
     return;
   }
 
   if (!connectWifiWithUserRetry()) {
     Serial.println("[wifi] Skipped by user; retaining saved time if available.");
+    tm local{};
+    if (!getLocalTimeSafe(local)) selectManualClock();
     return;
   }
 
@@ -4341,12 +4398,16 @@ void initializeClockAndNetwork() {
     if (synchronizeNtpWithFallback()) return;
     if (WiFi.status() == WL_CONNECTED) {
       Serial.println("[clock] NTP skipped by user; retaining saved time if present.");
+      tm local{};
+      if (!getLocalTimeSafe(local)) selectManualClock();
       return;
     }
     Serial.println("[wifi] Link lost during NTP setup; reconnecting.");
     wifiReady = connectWifiWithUserRetry();
   }
   Serial.println("[clock] Network setup skipped; retaining saved time if available.");
+  tm local{};
+  if (!getLocalTimeSafe(local)) selectManualClock();
 }
 
 void setupHardware() {
@@ -4751,7 +4812,7 @@ void setup() {
   preferences.begin("daily-plan", false);
   wifiAutoShutdown = preferences.getBool("wifi_auto_off", true);
   audioSafeguardEnabled = preferences.getBool("audio_guard", Config::AUDIO_SAFEGUARD_DEFAULT);
-  Serial.printf("[audio] Startup safeguard: %s (maximum %u%%).\n",
+  Serial.printf("[audio] Startup night guard: %s (maximum %u%%).\n",
                 audioSafeguardEnabled ? "ON" : "OFF",
                 audioSafeguardEnabled ? Config::AUDIO_SAFEGUARD_MAX_PERCENT : 100);
 
@@ -4795,7 +4856,7 @@ void setup() {
   }
 
   Serial.println("\nDaily Plan Assistant V4 firmware initialized.");
-  Serial.printf("Touch buttons: C=GPIO %u, D=GPIO %u, E=GPIO %u (undo/flashlight + self-test)\n",
+  Serial.printf("Touch buttons: Y=GPIO %u, Z=GPIO %u, Ctrl=GPIO %u (Ctrl+Z undo, Ctrl+Y redo, 5s torch)\n",
                 Config::BUTTON_C, Config::BUTTON_D, Config::BUTTON_E);
   Serial.printf("Wake relays: GPIO %u + GPIO %u (active LOW, parallel control)\n",
                 Config::RELAY_LEFT, Config::RELAY_RIGHT);
@@ -4830,6 +4891,7 @@ void loop() {
   updateTimer();
   updateTimerAndClock();
   updateFlashlight();
+  serviceBacklightIdle();
   refreshDisplayIfNeeded();
 
   // Work-over message: remain visible briefly before going to gym/library.
