@@ -42,7 +42,9 @@ constexpr uint8_t LCD_BACKLIGHT_DEFAULT_PERCENT = 100;
 constexpr uint8_t BUTTON_RGB_BRIGHTNESS = 32;
 constexpr uint8_t BUTTON_RGB_LED_PIN = 48; // ESP32-S3 DevKitC-1 built-in addressable RGB LED.
 constexpr bool LCD_CONTRAST_PWM_ENABLED = false;
-constexpr bool LCD_BACKLIGHT_PWM_ENABLED = false;
+// PWM remains available as an explicit runtime mode; direct GPIO mode is the
+// persistent default and uses no LCD PWM peripheral.
+constexpr bool LCD_BACKLIGHT_PWM_ENABLED = true;
 constexpr uint8_t BUTTON_RGB_DEFAULT_Z_R = 0;
 constexpr uint8_t BUTTON_RGB_DEFAULT_Z_G = 32;
 constexpr uint8_t BUTTON_RGB_DEFAULT_Z_B = 32;

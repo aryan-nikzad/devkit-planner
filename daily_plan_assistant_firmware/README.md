@@ -59,7 +59,7 @@ The LCD no longer horizontally scrolls long prompts. Each row is fitted to 16 co
 
 - The built-in ESP32-S3 RGB LED gives optional feedback while a touch input is held: green for Y, cyan for Z, and light blue for Ctrl. Feedback is disabled by default and persisted in NVS. Optional combo colors are also disabled by default. The new `button_rgb_v2` setting intentionally ignores the older enabled value after upgrade.
 - UART commands: `button feedback`, `button feedback on|off`, and `button feedback combo on|off`.
-- LCD backlight is strictly ON or OFF by direct GPIO; contrast is handled by the external resistor network. No LCD PWM is initialized or used.
+- LCD backlight has two persistent UART-selectable modes: direct GPIO ON/OFF is the default, or the legacy PWM brightness mode. Use `backlight mode direct` or `backlight mode pwm`; the selected mode survives reboot. Contrast remains handled by the external resistor network and never uses PWM.
 
 ## Prayer database
 
@@ -162,8 +162,9 @@ Other available commands:
 |---|---|
 | `lcd HELLO|WORLD` | Display two custom LCD test rows |
 | `contrast 40` | Set contrast duty to 40% |
-| `backlight on` / `backlight off` | Drive GPIO 5 directly (LOW = ON, HIGH = OFF) |
-| `backlight pwm` / `backlight <percent>` | Rejected/legacy; PWM and dim brightness modes are disabled |
+| `backlight mode direct` / `backlight mode pwm` | Select and persist direct or PWM backlight mode |
+| `backlight on` / `backlight off` | Turn the backlight on/off using the selected mode |
+| `backlight pwm` / `backlight <percent>` | Select PWM output or set PWM brightness |
 | `volume 20` | Set speaker/AUX signal amplitude (0–100%) |
 | `beep 1000 250 20` | Generate a 1 kHz tone for 250 ms at 20% signal amplitude |
 | `dididi` | Play the configured DIDIDI pattern |

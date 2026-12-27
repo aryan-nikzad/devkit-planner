@@ -446,11 +446,13 @@ uint32_t lcdContrastFrequency = Config::LCD_PWM_HZ;
 enum class LcdBacklightMode : uint8_t { PWM, ON, OFF };
 uint8_t lcdBacklightPercent = Config::LCD_BACKLIGHT_PERCENT;
 LcdBacklightMode lcdBacklightMode = LcdBacklightMode::ON;
+bool lcdBacklightPwmMode = false;
 bool lcdBacklightPwmAttached = false;
 uint32_t lcdBacklightFrequency = Config::LCD_BACKLIGHT_PWM_HZ;
 uint8_t lcdBacklightPercentBeforePeek = Config::LCD_BACKLIGHT_PERCENT;
 bool lcdBacklightPeekChangedPercent = false;
 bool setLcdBacklightMode(LcdBacklightMode mode);
+void setLcdBacklightPwmMode(bool enabled, bool persist);
 uint32_t lastUserActivityMs = 0;
 bool lcdIdleOff = false;
 uint8_t lcdWakePatternIndex = 0;
@@ -3662,6 +3664,7 @@ void printUartHelp() {
   Serial.println("lcd LINE1|LINE2              Test a two-line LCD message");
   Serial.println("contrast                      External resistor contrast; PWM disabled");
   Serial.println("backlight on|off             Direct GPIO backlight control");
+  Serial.println("backlight mode direct|pwm   Select and save backlight mode");
   Serial.println("                               (hold Z+Y+Ctrl 3s to toggle no-sleep mode)");
   Serial.println("night guard [on|off]         Persistently cap ALL audio output at 1% (default ON)");
   Serial.println("night guard on|off           Persistently cap audio at 1% (default ON)");
@@ -3814,6 +3817,19 @@ bool setLcdBacklightMode(LcdBacklightMode mode) {
   digitalWrite(Config::LCD_BACKLIGHT, mode == LcdBacklightMode::ON ? LOW : HIGH);
   lcdBacklightMode = mode;
   return true;
+}
+
+void setLcdBacklightPwmMode(bool enabled, bool persist) {
+  lcdBacklightPwmMode = enabled;
+  if (persist && preferencesReady) preferences.putBool("lcd_pwm_mode", enabled);
+  if (lcdBacklightMode == LcdBacklightMode::OFF) {
+    Serial.printf("[lcd] Backlight mode saved: %s; output remains OFF.\n",
+                  enabled ? "PWM" : "DIRECT");
+    return;
+  }
+  const bool applied = setLcdBacklightMode(enabled ? LcdBacklightMode::PWM : LcdBacklightMode::ON);
+  Serial.printf("[lcd] Backlight mode: %s%s\n", enabled ? "PWM" : "DIRECT",
+                applied ? " (saved)" : " (save applied, output unchanged)");
 }
 
 bool parsePercentValue(const String &value, long &percent) {
@@ -4043,6 +4059,10 @@ void processUartCommand(String command) {
       setLcdRows(first, second);
       Serial.println("[lcd] Test text displayed (16 columns per row).");
     }
+  } else if (lower == "backlight mode direct") {
+    setLcdBacklightPwmMode(false, true);
+  } else if (lower == "backlight mode pwm") {
+    setLcdBacklightPwmMode(true, true);
   } else if (lower == "backlight") {
     if (lcdBacklightMode == LcdBacklightMode::PWM) {
       Serial.printf("[lcd] Backlight: PWM, %u%% at %lu Hz.\n", lcdBacklightPercent,
@@ -4124,8 +4144,10 @@ void processUartCommand(String command) {
                   speakerAttached ? "ATTACHED" : "OFF",
                   speakerCurrentFrequency,
                   speakerAttached && speakerCurrentFrequency != 0 ? "YES" : "NO");
-    Serial.printf("[pwm] LCD contrast: DISABLED; backlight: DISABLED; mode: %s\n",
-                  lcdBacklightMode == LcdBacklightMode::ON ? "ON" : "OFF");
+    Serial.printf("[pwm] LCD contrast: DISABLED; backlight mode: %s; output: %s\n",
+                  lcdBacklightPwmMode ? "PWM" : "DIRECT",
+                  lcdBacklightMode == LcdBacklightMode::ON ? "ON" :
+                  lcdBacklightMode == LcdBacklightMode::PWM ? "PWM" : "OFF");
   } else if (lower.startsWith("audio safeguard ") || lower.startsWith("night guard ")) {
     Serial.println("Usage: night guard [on|off]");
   } else if (lower == "volume" || lower.startsWith("volume ")) {
@@ -5231,6 +5253,8 @@ void setup() {
   savedLcdPowerPercent = preferencesReady
       ? preferences.getUChar("lcd_power", Config::LCD_BACKLIGHT_DEFAULT_PERCENT)
       : Config::LCD_BACKLIGHT_DEFAULT_PERCENT;
+  lcdBacklightPwmMode = preferencesReady
+      ? preferences.getBool("lcd_pwm_mode", false) : false;
   if (savedLcdPowerPercent > 100) savedLcdPowerPercent = Config::LCD_BACKLIGHT_DEFAULT_PERCENT;
   lcdBacklightPercent = savedLcdPowerPercent;
   // Apply the saved screen timeout before diagnostics and network setup so the
@@ -5245,6 +5269,7 @@ void setup() {
   }
   lcdIdleTimeoutMs = static_cast<uint32_t>(LCD_TIMEOUT_OPTIONS_S[lcdTimeoutIndex]) * 1000UL;
   setupHardware();
+  if (lcdBacklightPwmMode) setLcdBacklightMode(LcdBacklightMode::PWM);
   audioSafeguardEnabled = preferencesReady
       ? preferences.getBool("audio_guard", Config::AUDIO_SAFEGUARD_DEFAULT)
       : Config::AUDIO_SAFEGUARD_DEFAULT;
