@@ -881,6 +881,14 @@ String normalizeButtonLabels(String text) {
   text.replace(" C ", " Z ");
   text.replace("D when", "Y when");
   text.replace("C when", "Z when");
+  text.replace("D.", "Y.");
+  text.replace("C.", "Z.");
+  text.replace("D:", "Y:");
+  text.replace("C:", "Z:");
+  text.replace("; D", "; Y");
+  text.replace("; C", "; Z");
+  text.replace(" D\n", " Y\n");
+  text.replace(" C\n", " Z\n");
   text.replace("Z/C=SKIP", "Z/CTRL=SKIP");
   text.replace("C=SKIP", "CTRL=SKIP");
   text.replace("Z=FAIL Z=SKIP", "Z=FAIL CTRL=SKIP");
@@ -1228,7 +1236,9 @@ void showMessage(const String &text) {
   currentMessage = normalized;
   if (historyPromptActive) return;
   String first, second;
-  makeCompactDisplay(normalized, first, second);
+  // Compact-display matching uses the legacy source templates, while all
+  // resulting LCD/UART text is normalized to the physical Y/Z/Ctrl labels.
+  makeCompactDisplay(text, first, second);
   setLcdRows(first, second);
   if (uartScreenTrace) Serial.printf("[LCD] %s\n", normalized.c_str());
 }
@@ -1265,13 +1275,13 @@ void showRemaining(const String &label, uint32_t secondsRemaining, uint16_t reco
 
   String second;
   if (label == "CALL BREAK") {
-    second = "D=end " + twoDigits(secondsRemaining / 60) + ":" + twoDigits(secondsRemaining % 60);
+    second = "Y=end " + twoDigits(secondsRemaining / 60) + ":" + twoDigits(secondsRemaining % 60);
   } else if (recommended > 0) {
     second = String(secondsRemaining / 60) + "m / " + String(recommended) + "m goal";
   } else {
     second = "Time left " + twoDigits(secondsRemaining / 60) + ":" + twoDigits(secondsRemaining % 60);
   }
-  currentMessage = title + " / " + second;
+  currentMessage = normalizeButtonLabels(title + " / " + second);
   if (historyPromptActive) return;
   setLcdRows(title, second);
 }
@@ -1514,7 +1524,7 @@ void requestHistoryOperation(HistoryOperation operation) {
   setLcdRows(operation == HistoryOperation::UNDO ? "CONFIRM UNDO?" : "CONFIRM REDO?",
              "Y=YES Z=NO");
   historyPromptRendering = false;
-  Serial.printf("[history] %s requested; waiting for D=confirm or C=cancel.\n",
+  Serial.printf("[history] %s requested; waiting for Y=confirm or Z=cancel.\n",
                 operation == HistoryOperation::UNDO ? "Undo" : "Redo");
 }
 
