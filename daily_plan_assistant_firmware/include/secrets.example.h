@@ -1,5 +1,5 @@
 #pragma once
 
-// Copy this file to include/secrets.h for the test-lab device.
-#define WIFI_SSID "Nikzad"
-#define WIFI_PASSWORD "@128677699@"
+// Copy this file to include/secrets.h and enter your Wi-Fi details.
+#define WIFI_SSID "YOUR_WIFI_NAME"
+#define WIFI_PASSWORD "YOUR_WIFI_PASSWORD"

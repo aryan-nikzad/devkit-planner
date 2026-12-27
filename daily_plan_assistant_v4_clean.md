@@ -1,5 +1,7 @@
 # Daily Plan Assistant — Functional Specification
 
+> Current button rules (these replace any older C/D wording below): **Y = yes / done / continue**, **Z = no / the other answer**, on every screen without exception. For food: Y = food is ready, Z = I must cook. For room organization and horizon changes: Y = yes, Z = no.
+
 **Version:** 4  
 **Target device:** ESP32-S3  
 **Document type:** Product behavior and implementation guidance

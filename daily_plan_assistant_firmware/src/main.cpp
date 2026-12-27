@@ -41,6 +41,7 @@ constexpr uint8_t SPEAKER_PWM_CHANNEL = 1;
 constexpr uint8_t BACKLIGHT_PWM_CHANNEL = 2;
 bool speakerAttached = false;
 bool speakerPinQuiet = true;
+bool amplifierOn = false;
 uint32_t amplifierShutdownAtMs = 0;
 uint8_t speakerVolumePercent = Config::SPEAKER_VOLUME_PERCENT;
 constexpr uint8_t NO_AUDIO_VOLUME_OVERRIDE = 255;
@@ -118,6 +119,15 @@ void wakeLight(bool enabled) {
 
 void setWakeRelay(uint8_t pin, bool enabled) {
   digitalWrite(pin, enabled ? LOW : HIGH); // Relay modules are active LOW.
+  if (pin == Config::RELAY_AMP) amplifierOn = enabled;
+}
+
+// Start the 2 s amplifier-off delay once; repeated calls must not postpone it.
+void scheduleAmplifierOff() {
+  if (amplifierOn && amplifierShutdownAtMs == 0) {
+    amplifierShutdownAtMs = millis() + 2000;
+    if (amplifierShutdownAtMs == 0) amplifierShutdownAtMs = 1;
+  }
 }
 
 void serviceAmplifierShutdown() {
@@ -149,7 +159,7 @@ void speakerApplyVolume() {
 void speakerSilence() {
   if (speakerAttached) pwmWriteDuty(Config::SPEAKER, SPEAKER_PWM_CHANNEL, 0);
   else digitalWrite(Config::SPEAKER, LOW);
-  amplifierShutdownAtMs = millis() + 2000;
+  scheduleAmplifierOff();
   speakerCurrentFrequency = 0;
 }
 
@@ -160,6 +170,7 @@ void speakerTone(uint16_t frequency) {
   }
   setWakeRelay(Config::RELAY_AMP, true);
   amplifierShutdownAtMs = 0;
+  speakerPinQuiet = false;
   if (!speakerAttached) {
     if (!pwmAttachPin(Config::SPEAKER, SPEAKER_PWM_CHANNEL, frequency, Config::SPEAKER_PWM_BITS)) {
       pinMode(Config::SPEAKER, OUTPUT);
@@ -168,7 +179,6 @@ void speakerTone(uint16_t frequency) {
       return;
     }
     speakerAttached = true;
-    speakerPinQuiet = false;
   } else if (pwmChangeFrequencyCompat(Config::SPEAKER, SPEAKER_PWM_CHANNEL,
                                       frequency, Config::SPEAKER_PWM_BITS) == 0) {
     speakerSilence();
@@ -196,28 +206,19 @@ void speakerStop() {
     digitalWrite(Config::SPEAKER, LOW);
     speakerPinQuiet = true;
   }
-  amplifierShutdownAtMs = millis() + 2000;
+  scheduleAmplifierOff();
 }
 
 void setAudioSafeguard(bool enabled) {
-  audioSafeguardEnabled = enabled;
-  if (enabled) {
-    if (speakerVolumePercent > Config::AUDIO_SAFEGUARD_MAX_PERCENT) {
-      speakerVolumePercent = Config::AUDIO_SAFEGUARD_MAX_PERCENT;
-    }
-    if (speakerVolumeOverridePercent != NO_AUDIO_VOLUME_OVERRIDE &&
-        speakerVolumeOverridePercent > Config::AUDIO_SAFEGUARD_MAX_PERCENT) {
-      speakerVolumeOverridePercent = Config::AUDIO_SAFEGUARD_MAX_PERCENT;
-    }
-  }
+  audioSafeguardEnabled = enabled; // The cap is applied on output, so your volume is kept.
   speakerApplyVolume();
 
-  const size_t written = preferences.putBool("audio_guard", enabled);
+  const size_t written = preferences.putBool("audio_guard_v2", enabled);
   if (written == 0) {
-    Serial.printf("[audio] Safeguard %s in RAM, but saving to Preferences failed.\\n",
+    Serial.printf("[audio] Safeguard %s in RAM, but saving to Preferences failed.\n",
                   enabled ? "enabled" : "disabled");
   } else {
-    Serial.printf("[audio] Safeguard %s and saved. Maximum output: %u%%.\\n",
+    Serial.printf("[audio] Safeguard %s and saved. Maximum output: %u%%.\n",
                   enabled ? "ENABLED" : "DISABLED",
                   enabled ? Config::AUDIO_SAFEGUARD_MAX_PERCENT : 100);
   }
@@ -479,7 +480,11 @@ bool noSleepChordFired = false;
 bool ctrlZChordActive = false;
 bool ctrlYChordActive = false;
 uint32_t lcdNoticeUntilMs = 0;
-String lcdNoticePrevLines[2];
+uint32_t menuOpenedMs = 0;                  // Timeout picker / undo prompt opening time.
+constexpr uint32_t MENU_TIMEOUT_MS = 20000; // Unanswered menus close themselves.
+uint32_t unlockTapMs = 0;
+bool clockResyncActive = false;
+bool clockVerified = false;                 // True after NTP or a manual confirmation.
 void showLcdNotice(const String &first, const String &second);
 void serviceLcdNotice();
 void renderLcdTimeoutPicker();
@@ -490,7 +495,6 @@ constexpr uint16_t LCD_TIMEOUT_OPTIONS_S[] = {5, 15, 30, 45, 60, 120};
 constexpr size_t LCD_TIMEOUT_OPTION_COUNT = 6;
 size_t lcdTimeoutIndex = 1;
 bool lcdTimeoutPickerActive = false;
-bool lcdTimeoutPickerRendering = false;
 bool buttonFeedbackEnabled = true;
 bool buttonFeedbackComboEnabled = false;
 uint8_t savedLcdPowerPercent = Config::LCD_BACKLIGHT_DEFAULT_PERCENT;
@@ -501,7 +505,6 @@ void endLcdPeek();
 void serviceLightSleep();
 void updateButtonFeedback();
 bool isAlarmState();
-String normalizeButtonLabels(String text);
 
 // Button input and gesture state. TTP223 outputs are active HIGH.
 struct ButtonInput {
@@ -592,7 +595,6 @@ uint8_t undoHistoryCount = 0;
 uint8_t redoHistoryCount = 0;
 HistoryOperation historyPromptOperation = HistoryOperation::NONE;
 bool historyPromptActive = false;
-bool historyPromptRendering = false;
 bool flashlightActive = false;
 uint32_t flashlightStartedMs = 0;
 
@@ -725,9 +727,9 @@ String prayerName(uint8_t index) {
 }
 
 String prayerMessage(uint8_t index) {
-  if (index == 0) return "DO FAJR PRAYER / PRESS D WHEN DONE";
-  if (index == 1) return "DO DUHR PRAYER, THEN ASR / PRESS D WHEN DONE";
-  return "DO MAGHRIB PRAYER, THEN ISHA / PRESS D WHEN DONE";
+  if (index == 0) return "DO FAJR PRAYER / PRESS Y WHEN DONE";
+  if (index == 1) return "DO DUHR PRAYER, THEN ASR / PRESS Y WHEN DONE";
+  return "DO MAGHRIB PRAYER, THEN ISHA / PRESS Y WHEN DONE";
 }
 
 bool hasPendingArrivedPrayer() {
@@ -760,27 +762,53 @@ String fitLcdLine(String value) {
   return value;
 }
 
+bool overlayActive() {
+  return lcdTimeoutPickerActive || historyPromptActive || lcdNoticeUntilMs != 0;
+}
+
+void writeLcd(const String &first, const String &second) {
+  lcd.setCursor(0, 0);
+  lcd.print(fitLcdLine(first));
+  lcd.setCursor(0, 1);
+  lcd.print(fitLcdLine(second));
+}
+
 void renderLcd() {
+  displayDirty = false;
+  if (overlayActive()) return; // The real screen returns when the overlay closes.
   const bool passiveProgress = timerMode != TimerMode::NONE ||
                                (state == State::SLEEP_SCREEN) ||
                                (state == State::START_PROMPT && startWindowCountdown);
   if (!passiveProgress) lastUserActivityMs = millis();
-  lcd.setCursor(0, 0);
-  lcd.print(fitLcdLine(lcdLines[0]));
-  lcd.setCursor(0, 1);
-  lcd.print(fitLcdLine(lcdLines[1]));
-  displayDirty = false;
+  writeLcd(lcdLines[0], lcdLines[1]);
 }
 
 void setLcdRows(const String &first, const String &second) {
-  if (historyPromptActive && !historyPromptRendering) return;
-  // Background clock updates may refresh the routine message while the boot
-  // picker is open. Keep those updates in RAM, but never let them replace the
-  // picker visible on the physical LCD.
-  if (lcdTimeoutPickerActive && !lcdTimeoutPickerRendering) return;
-  lcdLines[0] = normalizeButtonLabels(first);
-  lcdLines[1] = normalizeButtonLabels(second);
-  displayDirty = true;
+  const bool changed = first != lcdLines[0] || second != lcdLines[1];
+  lcdLines[0] = first;
+  lcdLines[1] = second;
+  if (changed) lcdNoticeUntilMs = 0; // A new instruction always beats a temporary notice.
+  renderLcd();
+}
+
+// Light the screen when something happens on its own and needs attention.
+void wakeScreen() {
+  if (lcdIdleOff || lcdBacklightMode == LcdBacklightMode::OFF) {
+    setLcdBacklightMode(LcdBacklightMode::ON);
+    lcdIdleOff = false;
+  }
+  lcdPeekActive = false;
+  lcdWakePatternIndex = 0;
+  lastUserActivityMs = millis();
+}
+
+// Close menus and notices so an alarm or a new step is never hidden.
+void dismissOverlays() {
+  if (!overlayActive()) return;
+  lcdTimeoutPickerActive = false;
+  historyPromptActive = false;
+  historyPromptOperation = HistoryOperation::NONE;
+  lcdNoticeUntilMs = 0;
   renderLcd();
 }
 
@@ -836,33 +864,21 @@ void serviceBacklightIdle() {
 constexpr uint16_t LCD_NOTICE_MS = 4000;
 
 void showLcdNotice(const String &first, const String &second) {
-  // Snapshot the live screen, flash the notice, and restore once it expires.
-  if (lcdNoticeUntilMs == 0) {
-    lcdNoticePrevLines[0] = lcdLines[0];
-    lcdNoticePrevLines[1] = lcdLines[1];
-  }
-  lcdLines[0] = first;
-  lcdLines[1] = second;
   lcdNoticeUntilMs = millis() + LCD_NOTICE_MS;
-  displayDirty = true;
-  renderLcd();
+  if (lcdNoticeUntilMs == 0) lcdNoticeUntilMs = 1;
+  writeLcd(first, second);
 }
 
 void serviceLcdNotice() {
   if (lcdNoticeUntilMs == 0) return;
-  if (static_cast<uint32_t>(millis()) < lcdNoticeUntilMs) return;
+  if (static_cast<int32_t>(millis() - lcdNoticeUntilMs) < 0) return;
   lcdNoticeUntilMs = 0;
-  lcdLines[0] = lcdNoticePrevLines[0];
-  lcdLines[1] = lcdNoticePrevLines[1];
-  displayDirty = true;
   renderLcd();
 }
 
 void renderLcdTimeoutPicker() {
-  lcdTimeoutPickerRendering = true;
-  setLcdRows("SCREEN TIMEOUT",
-             String(LCD_TIMEOUT_OPTIONS_S[lcdTimeoutIndex]) + "S CTRL=NEXT");
-  lcdTimeoutPickerRendering = false;
+  writeLcd("SCREEN TIMEOUT",
+           String(LCD_TIMEOUT_OPTIONS_S[lcdTimeoutIndex]) + "s Ctrl=next");
 }
 
 void enableLcdTimeoutPicker() {
@@ -874,6 +890,8 @@ void enableLcdTimeoutPicker() {
     lcdWakePatternIndex = 0;
   }
   lastUserActivityMs = millis();
+  menuOpenedMs = millis();
+  lcdNoticeUntilMs = 0;
   renderLcdTimeoutPicker();
 }
 
@@ -888,35 +906,6 @@ void commitLcdTimeout() {
   }
   showLcdNotice("TIMEOUT SAVED", String(selected) + " SECONDS");
   lastUserActivityMs = millis();
-}
-
-String normalizeButtonLabels(String text) {
-  text.replace("D=", "Y=");
-  text.replace("C=", "Z=");
-  text.replace("PRESS D", "PRESS Y");
-  text.replace("PRESS C", "PRESS Z");
-  text.replace("D =", "Y =");
-  text.replace("C =", "Z =");
-  text.replace(" D/", " Y/");
-  text.replace(" C/", " Z/");
-  text.replace(" D=", " Y=");
-  text.replace(" C=", " Z=");
-  text.replace(" D ", " Y ");
-  text.replace(" C ", " Z ");
-  text.replace("D when", "Y when");
-  text.replace("C when", "Z when");
-  text.replace("D.", "Y.");
-  text.replace("C.", "Z.");
-  text.replace("D:", "Y:");
-  text.replace("C:", "Z:");
-  text.replace("; D", "; Y");
-  text.replace("; C", "; Z");
-  text.replace(" D\n", " Y\n");
-  text.replace(" C\n", " Z\n");
-  text.replace("Z/C=SKIP", "Z/CTRL=SKIP");
-  text.replace("C=SKIP", "CTRL=SKIP");
-  text.replace("Z=FAIL Z=SKIP", "Z=FAIL CTRL=SKIP");
-  return text;
 }
 
 String firstNumberIn(const String &text) {
@@ -949,7 +938,7 @@ void makeCompactDisplay(const String &raw, String &first, String &second) {
   String text = raw;
   text.trim();
   first = "Daily plan ready";
-  second = "D = Continue";
+  second = "Y = Continue";
 
   // Start, sleep, recovery and clock/database errors.
   if (text.startsWith("SLEEP TILL FAJR / REMAINING:")) {
@@ -958,22 +947,22 @@ void makeCompactDisplay(const String &raw, String &first, String &second) {
     remaining.trim();
     first = "Sleep until Fajr";
     second = remaining;
-  } else if (text.startsWith("SLEEP TILL FAJR ") && text.indexOf("PRESS D TO START") >= 0) {
+  } else if (text.startsWith("SLEEP TILL FAJR ") && text.indexOf("PRESS Y TO START") >= 0) {
     String remaining = firstNumberIn(text);
     first = "Fajr in " + remaining + " min";
-    second = "D = Start day";
-  } else if (text.startsWith("PRESS D TO START YOUR DAY")) {
+    second = "Y = Start day";
+  } else if (text.startsWith("PRESS Y TO START YOUR DAY")) {
     first = "Ready to start?";
-    second = "D = Start day";
+    second = "Y = Start day";
   } else if (text.startsWith("WAKEUP!!!")) {
     first = "Wake up now!";
-    second = "D stops alarm";
+    second = "Y stops alarm";
   } else if (text.startsWith("YOUR DAY IS IN PROGRESS")) {
     first = "Resume your day?";
-    second = "D=Resume C=Reset";
+    second = "Y=Resume Z=Reset";
   } else if (text.startsWith("POWER WAS LOST DURING")) {
     first = "Did you finish?";
-    second = "D=Yes C=Repeat";
+    second = "Y=Yes Z=Repeat";
   } else if (text.startsWith("TIME OR PRAYER CSV") || text.startsWith("NO PRAYER DATA")) {
     first = "No prayer data";
     second = "Check CSV + date";
@@ -987,110 +976,110 @@ void makeCompactDisplay(const String &raw, String &first, String &second) {
   // Morning routine and Fajr.
   } else if (text.startsWith("SHOWER")) {
     first = "Take a shower";
-    second = "D when finished";
+    second = "Y when finished";
   } else if (text.startsWith("1. WEAR OUTSIDE CLOTHES") || text.startsWith("1. WEAR YOUR GYM SUIT")) {
     first = text.startsWith("1. WEAR YOUR GYM SUIT") ? "Wear gym clothes" : "Dress to go out";
-    second = "Bath + wudu; D";
+    second = "Bath + wudu; Y";
   } else if (text.startsWith("WAIT ") && text.indexOf("FOR FAJR AZAN") >= 0) {
     first = "Waiting for Fajr";
     second = firstNumberIn(text) + " min remaining";
   } else if (text.startsWith("DO FAJR PRAYER")) {
     first = "Pray Fajr now";
-    second = "D when finished";
+    second = "Y when finished";
   } else if (text.startsWith("DO DUHR PRAYER")) {
     first = "Pray Dhuhr, Asr";
-    second = "D when finished";
+    second = "Y when finished";
   } else if (text.startsWith("DO MAGHRIB PRAYER")) {
     first = "Maghrib + Isha";
-    second = "D when finished";
+    second = "Y when finished";
   } else if (text.startsWith("CHANGE INTO YOUR GYM SUIT")) {
     first = "Put on gym suit";
-    second = "D when finished";
+    second = "Y when finished";
   } else if (text.startsWith("GO TO NATURE:")) {
     first = "Go to the grass";
-    second = "D when at grass";
+    second = "Y when at grass";
   } else if (text.startsWith("RELAX FOR ")) {
     first = "Relax outside";
     second = firstNumberIn(text) + " min remaining";
   } else if (text.startsWith("RELAXED ENOUGH!")) {
     first = "Relaxation done";
-    second = "D = Continue";
+    second = "Y = Continue";
   } else if (text.startsWith("1. GET BACK HOME")) {
     first = "Return home";
-    second = "D when changed";
+    second = "Y when changed";
 
   // Organizing and the paper life plan.
   } else if (text.startsWith("DOES YOUR ROOM NEED")) {
     first = "Tidy your room?";
-    second = "C=Yes D=No";
+    second = "Y=Yes Z=No";
   } else if (text.startsWith("1. START ORGANIZING")) {
     first = "Tidy room now";
-    second = "D when started";
+    second = "Y when started";
   } else if (text.startsWith("GRAB YOUR MASTERPLAN")) {
     first = "Have life plan?";
-    second = "D=Review C=Make";
+    second = "Y=Review Z=Make";
   } else if (text.startsWith("IS YOUR BIGGEST LIFE GOAL")) {
     first = "Goal still true?";
-    second = "D=Yes C=Rewrite";
+    second = "Y=Yes Z=Rewrite";
   } else if (text.startsWith("DO YOUR HORIZONS")) {
     first = "Edit time plan?";
-    second = "D=No C=Yes";
+    second = "Y=Yes Z=No";
   } else if (text.startsWith("IS THE HORIZON MARKED")) {
     first = "Current stage?";
-    second = "D=Yes C=Done";
+    second = "Y=Yes Z=Done";
   } else if (text.startsWith("IS THE CURRENT HORIZON'S MILESTONE")) {
     first = "Key steps OK?";
-    second = "D=Yes C=Update";
+    second = "Y=Yes Z=Update";
   } else if (text.startsWith("IS THE MILESTONE MARKED")) {
     first = "Current step?";
-    second = "D=Yes C=Done";
+    second = "Y=Yes Z=Done";
   } else if (text.startsWith("DO YOU HAVE A TASK LIST")) {
     first = "Task list ready?";
-    second = "D=Yes C=Write";
+    second = "Y=Yes Z=Write";
   } else if (text.startsWith("WRITE DONE!")) {
     first = "Add DONE beside";
-    second = "Mark new; D=Done";
+    second = "Mark new; Y=Done";
   } else if (text.startsWith("PREPARE A PEN")) {
     first = "Get pen + paper";
-    second = "D when ready";
+    second = "Y when ready";
   } else if (text.startsWith("WRITE 'MASTERPLAN'")) {
     first = "Write MASTERPLAN";
-    second = "D when finished";
+    second = "Y when finished";
   } else if (text.startsWith("WRITE YOUR BIGGEST GOAL")) {
     first = "Write main goal";
-    second = "D when finished";
+    second = "Y when finished";
   } else if (text.startsWith("WRITE YOUR HORIZONS")) {
     first = "List time stages";
-    second = "D when finished";
+    second = "Y when finished";
   } else if (text.startsWith("MARK THE CURRENT HORIZON")) {
     first = "Mark this stage";
-    second = "D when finished";
+    second = "Y when finished";
   } else if (text.startsWith("WRITE OR UPDATE THE MILESTONES") || text.startsWith("WRITE THE MILESTONES")) {
     first = "Write key steps";
-    second = "D when finished";
+    second = "Y when finished";
   } else if (text.startsWith("MARK THE CURRENT MILESTONE")) {
     first = "Mark this step";
-    second = "D when finished";
+    second = "Y when finished";
   } else if (text.startsWith("WRITE THE TASK LIST") || text.startsWith("COMPILE THE TASK LIST")) {
     first = "Write task list";
-    second = "D when finished";
+    second = "Y when finished";
   } else if (text.startsWith("Well Done! Now you have a map")) {
     first = "Plan is ready!";
-    second = "D = Continue";
+    second = "Y = Continue";
   } else if (text.startsWith("PUT A4 PAPER 1")) {
     first = "Post goals + map";
-    second = "D when finished";
+    second = "Y when finished";
   } else if (text.startsWith("PUT A4 PAPER 2")) {
     first = "Post stage steps";
-    second = "D when finished";
+    second = "Y when finished";
   } else if (text.startsWith("PUT A4 PAPER 3")) {
     first = "Post task list";
-    second = "D when finished";
+    second = "Y when finished";
 
   // Work sessions, breaks and meals.
   } else if (text.startsWith("1. START WORKING")) {
     first = "Start your work";
-    second = "D when you start";
+    second = "Y when you start";
   } else if (text.startsWith("ORGANIZE FOR ") || text.startsWith("ORGANIZE FOR /")) {
     first = "Tidy your room";
     second = firstNumberIn(text) + " min remaining";
@@ -1105,28 +1094,28 @@ void makeCompactDisplay(const String &raw, String &first, String &second) {
     second = "Next: " + selectedActivity();
   } else if (text.startsWith("POMO COMPLETE")) {
     first = "Work block done";
-    second = "D = Start break";
+    second = "Y = Start break";
   } else if (text.startsWith("SESSION COMPLETE")) {
     first = "Gym set finished";
-    second = "D = Start break";
+    second = "Y = Start break";
   } else if (text.startsWith("POMO BREAK !!!")) {
     first = "Take a break";
     second = firstNumberIn(text) + " min remaining";
   } else if (text.startsWith("DO YOU WANT TO EAT LUNCH")) {
     first = "Eat lunch now?";
-    second = "D=Yes C=No";
+    second = "Y=Yes Z=No";
   } else if (text.startsWith("ARE YOU HUNGRY")) {
     first = "Hungry now?";
-    second = "D=Yes C=No";
-  } else if (text.startsWith("DO YOU HAVE FOOD OR MUST YOU COOK")) {
+    second = "Y=Yes Z=No";
+  } else if (text.startsWith("DO YOU HAVE FOOD READY")) {
     first = "Food ready?";
-    second = "D=Have C=Cook";
-  } else if (text.startsWith("PRESS D WHEN YOU STARTED DINNER")) {
+    second = "Y=Yes Z=Cook";
+  } else if (text.startsWith("PRESS Y WHEN YOU STARTED DINNER")) {
     first = "Start dinner now";
-    second = "D = Started";
-  } else if (text.startsWith("PRESS D WHEN YOU STARTED EATING")) {
+    second = "Y = Started";
+  } else if (text.startsWith("PRESS Y WHEN YOU STARTED EATING")) {
     first = "Start eating now";
-    second = "D = Started";
+    second = "Y = Started";
   } else if (text.startsWith("COOKING LUNCH")) {
     first = "Cook lunch";
     second = mealProgressLine(text);
@@ -1143,50 +1132,50 @@ void makeCompactDisplay(const String &raw, String &first, String &second) {
   // Getting ready, gym/library and calls.
   } else if (text.startsWith("ARE YOU HOME OR OUTSIDE")) {
     first = "Are you at home?";
-    second = "D=Home C=Outside";
+    second = "Y=Home Z=Outside";
   } else if (text.startsWith("ARE YOU WEARING YOUR GYM CLOTHES")) {
     first = "Gym clothes on?";
-    second = "D=Yes C=Change";
+    second = "Y=Yes Z=Change";
   } else if (text.startsWith("GO HOME, CHANGE INTO GYM SUIT")) {
     first = "Change into gym";
-    second = "D when finished";
+    second = "Y when finished";
   } else if (text.startsWith("GO TO BATH")) {
     first = "Go to bathroom";
-    second = "D when finished";
+    second = "Y when finished";
   } else if (text.startsWith("WEAR YOUR GYM SUIT")) {
     first = "Put on gym suit";
-    second = "D when finished";
+    second = "Y when finished";
   } else if (text.startsWith("WEAR YOUR FORMAL OUTFIT")) {
     first = "Dress to go out";
-    second = "D when finished";
+    second = "Y when finished";
   } else if (text.startsWith("GO TO GRASS PARK")) {
     first = "Go to grass park";
-    second = "D on arrival";
+    second = "Y on arrival";
   } else if (text.startsWith("GO TO LIBRARY PARK")) {
     first = "Go to library";
-    second = "D on arrival";
+    second = "Y on arrival";
   } else if (text.startsWith("WAIT TILL 4:30PM")) {
     first = "Wait until 16:30";
     int nowAt = text.indexOf("NOW: ");
     second = nowAt >= 0 ? "Now: " + text.substring(nowAt + 5) : "Please wait";
-  } else if (text.startsWith("DO YOU WANT TO TALK WITH HER AGAIN")) {
+  } else if (text.startsWith("TALK WITH HER AGAIN")) {
     first = "Call her again?";
-    second = "D=Yes C=No";
+    second = "Y=Yes Z=No";
   } else if (text.startsWith("DO YOU WANT TO TALK WITH HER TODAY")) {
     first = "Call her today?";
-    second = "D=Yes C=No";
+    second = "Y=Yes Z=No";
   } else if (text.startsWith("TALK WITH HER FOR")) {
     first = "Phone call";
     second = firstNumberIn(text) + " min remaining";
   } else if (text.startsWith("CALL BREAK")) {
     first = "Call break";
-    second = "D=end call; wait";
+    second = "Y=end call; wait";
   } else if (text.startsWith("END THE CALL NOW")) {
     first = "End the call now";
-    second = "D stops alarm";
+    second = "Y stops alarm";
   } else if (text.startsWith("GET INSIDE THE")) {
     first = selectedActivity() == "GYM" ? "Enter the gym" : "Enter library";
-    second = "D when you start";
+    second = "Y when you start";
   } else if (text.startsWith("WORKOUT")) {
     first = "Do your workout";
     second = firstNumberIn(text) + " min remaining";
@@ -1195,47 +1184,47 @@ void makeCompactDisplay(const String &raw, String &first, String &second) {
     second = firstNumberIn(text) + " min remaining";
   } else if (text.startsWith("DO YOU WANT TO CONTINUE")) {
     first = "Another session?";
-    second = "D=Yes C=No";
+    second = "Y=Yes Z=No";
   } else if (text.startsWith("GO BACK HOME / CHANGE YOUR CLOTHES")) {
     first = "Go home, change";
-    second = "D when finished";
+    second = "Y when finished";
 
   // Evening and sleep routine.
-  } else if (text.startsWith("GO HOME. PRESS D WHEN HOME")) {
+  } else if (text.startsWith("GO HOME. PRESS Y WHEN HOME")) {
     first = "Go home now";
-    second = "D when home";
+    second = "Y when home";
   } else if (text.startsWith("CAN YOU PRAY TONIGHT")) {
     first = "Can you pray?";
-    second = "D=Pray C=Ghusl";
+    second = "Y=Pray Z=Ghusl";
   } else if (text.startsWith("POWER OFF YOUR PC")) {
     first = "Shut down PC";
-    second = "D when finished";
-  } else if (text.startsWith("DRINK AT LEAST HALF")) {
+    second = "Y when finished";
+  } else if (text.startsWith("DRINK HALF GLASS")) {
     first = "Drink water";
-    second = "Rinse + brush; D";
+    second = "Rinse + brush; Y";
   } else if (text.startsWith("GO PEE")) {
     first = "Use the bathroom";
-    second = "D when finished";
+    second = "Y when finished";
   } else if (text.startsWith("MAKE YOUR BED")) {
     first = "Make your bed";
-    second = "D when finished";
-  } else if (text.startsWith("PUT THIS DEVICE")) {
+    second = "Y when finished";
+  } else if (text.startsWith("PUT DEVICE")) {
     first = "Plug in device";
-    second = "D when finished";
+    second = "Y when finished";
   } else if (text.startsWith("TURN OFF THE LAMPS")) {
     first = "Turn off lights";
-    second = "D when finished";
+    second = "Y when finished";
   } else if (text.startsWith("WAIT ") && text.indexOf("PRAY BEFORE SLEEP") >= 0) {
     first = "Wait for prayer";
     second = "Prayer in " + firstNumberIn(text) + " min";
   } else {
     // Unknown messages are word-wrapped rather than cut in the middle of a word.
     String compact = text;
-    compact.replace("PRESS D WHEN DONE", "D when finished");
-    compact.replace("PRESS D WHEN READY", "D when ready");
-    compact.replace("PRESS D WHEN STARTED", "D when started");
-    compact.replace("PRESS D FOR YES, C FOR NO", "D=Yes C=No");
-    compact.replace("PRESS C FOR YES, D FOR NO", "C=Yes D=No");
+    compact.replace("PRESS Y WHEN DONE", "Y when finished");
+    compact.replace("PRESS Y WHEN READY", "Y when ready");
+    compact.replace("PRESS Y WHEN STARTED", "Y when started");
+    compact.replace("PRESS Y FOR YES, Z FOR NO", "Y=Yes Z=No");
+    compact.replace("PRESS Z FOR YES, Y FOR NO", "Z=Yes Y=No");
     compact.replace("MINUTES", "min");
     compact.replace("MINS", "min");
     int split = compact.lastIndexOf(' ', 16);
@@ -1251,62 +1240,48 @@ void makeCompactDisplay(const String &raw, String &first, String &second) {
       if (second.length() > 16) second = second.substring(0, 15) + "~";
     }
   }
-  first = normalizeButtonLabels(first);
-  second = normalizeButtonLabels(second);
 }
 
 void showMessage(const String &text) {
-  const String normalized = normalizeButtonLabels(text);
-  currentMessage = normalized;
-  if (historyPromptActive) return;
+  currentMessage = text;
   String first, second;
   // Compact-display matching uses the legacy source templates, while all
   // resulting LCD/UART text is normalized to the physical Y/Z/Ctrl labels.
   makeCompactDisplay(text, first, second);
   setLcdRows(first, second);
-  if (uartScreenTrace) Serial.printf("[LCD] %s\n", normalized.c_str());
+  if (uartScreenTrace) Serial.printf("[LCD] %s\n", text.c_str());
 }
 
 void refreshDisplayIfNeeded() {
   if (displayDirty) renderLcd();
 }
 
-String timerText(uint32_t seconds) {
-  if (seconds >= 3600) {
-    uint32_t hours = seconds / 3600;
-    uint32_t minutes = (seconds % 3600) / 60;
-    return String(hours) + "h" + twoDigits(minutes) + "m LEFT";
-  }
-  uint32_t minutes = seconds / 60;
-  uint32_t remainder = seconds % 60;
-  return twoDigits(minutes) + ":" + twoDigits(remainder) + " LEFT";
-}
-
-void showRemaining(const String &label, uint32_t secondsRemaining, uint16_t recommended = 0) {
+void showRemaining(const String &label, uint32_t seconds, uint16_t recommended = 0) {
   String title = label;
-  if (title == "WORK FOR") title = "Focus on work";
-  else if (title == "ORGANIZE") title = "Tidy your room";
-  else if (title == "POMO BREAK") title = "Take a break";
-  else if (title == "TALK WITH HER FOR" || title == "TALK WITH HER") title = "Phone call";
-  else if (title == "CALL BREAK") title = "Call break";
-  else if (title == "WORKOUT") title = "Do your workout";
-  else if (title == "READING") title = "Read your book";
-  else if (title == "RELAX FOR") title = "Relax outside";
-  else if (title == "COOKING LUNCH") title = "Cook lunch";
-  else if (title == "EATING LUNCH") title = "Eat lunch";
-  else if (title == "COOKING DINNER") title = "Cook dinner";
-  else if (title == "EATING DINNER") title = "Eat dinner";
+  if (label == "WORK FOR") title = "Focus on work";
+  else if (label == "ORGANIZE") title = "Tidy your room";
+  else if (label == "POMO BREAK") title = "Take a break";
+  else if (label == "TALK WITH HER FOR" || label == "TALK WITH HER") title = "Phone call";
+  else if (label == "CALL BREAK") title = "Call break";
+  else if (label == "WORKOUT") title = "Do your workout";
+  else if (label == "READING") title = "Read your book";
+  else if (label == "RELAX FOR") title = "Relax outside";
+  else if (label == "COOKING LUNCH") title = "Cook lunch";
+  else if (label == "EATING LUNCH") title = "Eat lunch";
+  else if (label == "COOKING DINNER") title = "Cook dinner";
+  else if (label == "EATING DINNER") title = "Eat dinner";
 
+  const String minutesLeft = String((seconds + 59) / 60);
   String second;
   if (label == "CALL BREAK") {
-    second = "Y=end " + twoDigits(secondsRemaining / 60) + ":" + twoDigits(secondsRemaining % 60);
+    second = (callEndedDuringBreak ? "Ended, wait " : "Y=ended, ") + minutesLeft + "m";
   } else if (recommended > 0) {
-    second = String(secondsRemaining / 60) + "m / " + String(recommended) + "m goal";
+    // Count-up meal timer: "seconds" is the elapsed time.
+    second = String(seconds / 60) + "/" + String(recommended) + "m  Y=done";
   } else {
-    second = "Time left " + twoDigits(secondsRemaining / 60) + ":" + twoDigits(secondsRemaining % 60);
+    second = minutesLeft + " min left";
   }
-  currentMessage = normalizeButtonLabels(title + " / " + second);
-  if (historyPromptActive) return;
+  currentMessage = title + " / " + second;
   setLcdRows(title, second);
 }
 
@@ -1409,7 +1384,6 @@ void clearHistory() {
   redoHistoryCount = 0;
   historyPromptOperation = HistoryOperation::NONE;
   historyPromptActive = false;
-  historyPromptRendering = false;
 }
 
 void pushSnapshot(AppSnapshot *stack, uint8_t &count, const AppSnapshot &snapshot) {
@@ -1487,6 +1461,9 @@ void restoreAppSnapshot(const AppSnapshot &snapshot) {
   lcdLines[1] = String(snapshot.lcdLines[1]);
   displayDirty = true;
   timerDisplayDirty = true;
+  timerLastRenderedMinute = UINT32_MAX;
+  lastTimerDisplayMs = 0;
+  if (wakeAlarmActive) wakeStageStartMs = millis();
 
   // Re-arm software alarm cadence without replaying the state entry action.
   if (state == State::WAKE_ALARM && wakeAlarmActive) {
@@ -1528,28 +1505,31 @@ void applyRedo() {
 
 void restoreHistoryPromptDisplay() {
   historyPromptActive = false;
-  historyPromptRendering = false;
-  if (currentMessage.length() > 0) showMessage(currentMessage);
-  else setLcdRows(lcdLines[0], lcdLines[1]);
+  renderLcd();
 }
 
 void requestHistoryOperation(HistoryOperation operation) {
   const bool available = operation == HistoryOperation::UNDO
                            ? undoHistoryCount > 0 : redoHistoryCount > 0;
   if (!available) {
-    setLcdRows(operation == HistoryOperation::UNDO ? "NOTHING TO UNDO" : "NOTHING TO REDO",
-               "NO HISTORY AVAILABLE");
+    showLcdNotice(operation == HistoryOperation::UNDO ? "Nothing to undo" : "Nothing to redo", "");
     return;
   }
 
   historyPromptOperation = operation;
   historyPromptActive = true;
-  historyPromptRendering = true;
-  setLcdRows(operation == HistoryOperation::UNDO ? "CONFIRM UNDO?" : "CONFIRM REDO?",
-             "Y=YES Z=NO");
-  historyPromptRendering = false;
+  lcdNoticeUntilMs = 0;
+  menuOpenedMs = millis();
+  lastUserActivityMs = millis();
+  writeLcd(operation == HistoryOperation::UNDO ? "Confirm undo?" : "Confirm redo?",
+           "Y=Yes Z=No");
   Serial.printf("[history] %s requested; waiting for Y=confirm or Z=cancel.\n",
                 operation == HistoryOperation::UNDO ? "Undo" : "Redo");
+}
+
+void serviceMenuTimeout() {
+  if (!lcdTimeoutPickerActive && !historyPromptActive) return;
+  if (static_cast<uint32_t>(millis() - menuOpenedMs) >= MENU_TIMEOUT_MS) dismissOverlays();
 }
 
 void resolveHistoryPrompt(Button button) {
@@ -1749,12 +1729,13 @@ InputAction readInputAction() {
       lcdTimeoutIndex = (lcdTimeoutIndex + 1) % LCD_TIMEOUT_OPTION_COUNT;
       renderLcdTimeoutPicker();
       lastUserActivityMs = now;
+      menuOpenedMs = now;
     } else if (yEdge == ButtonEdge::RELEASED) {
       commitLcdTimeout();
     } else if (zEdge == ButtonEdge::RELEASED) {
       lcdTimeoutPickerActive = false;
       lastUserActivityMs = now;
-      if (currentMessage.length() > 0) showMessage(currentMessage);
+      renderLcd();
       Serial.println("[lcd] Screen timeout picker skipped; saved value kept.");
     }
     return InputAction::NONE;
@@ -1809,16 +1790,18 @@ InputAction readInputAction() {
 
   if (lcdIdleOff) {
     // Dark-screen input is a lock, not a normal button mode. Consume every
-    // release until the exact Ctrl,Z,Y,Ctrl,Z,Y wake pattern is completed.
+    // release until the exact Ctrl,Z,Y wake pattern is completed.
     // Any press that does not complete that wake pattern only produces a
     // short dim flash so the user can glance at the screen without unlocking.
-    const uint8_t expected[] = {2, 0, 1, 2, 0, 1}; // Ctrl, Z, Y, Ctrl, Z, Y.
+    const uint8_t expected[] = {2, 0, 1}; // Ctrl, Z, Y.
+    if (lcdWakePatternIndex != 0 && now - unlockTapMs > 5000) lcdWakePatternIndex = 0;
     const uint8_t releaseCount = static_cast<uint8_t>(
         (ctrlEdge == ButtonEdge::RELEASED && !suppressCtrlRelease ? 1 : 0) +
         (zEdge == ButtonEdge::RELEASED && !suppressZRelease ? 1 : 0) +
         (yEdge == ButtonEdge::RELEASED && !suppressYRelease ? 1 : 0));
     const bool released = releaseCount != 0;
     if (released) {
+      unlockTapMs = now;
       if (releaseCount > 1) {
         lcdWakePatternIndex = 0;
         beginLcdPeek();
@@ -1910,7 +1893,7 @@ void toggleFlashlight() {
     return;
   }
   if (wakeAlarmActive || historyStateIsRoutineAlarm(state)) {
-    setLcdRows("ALARM CONTROLS", "LIGHTS BUSY");
+    showLcdNotice("Alarm is active", "Light is busy");
     Serial.println("[flashlight] Ignored while an alarm owns the relays.");
     return;
   }
@@ -1918,9 +1901,9 @@ void toggleFlashlight() {
   flashlightActive = !flashlightActive;
   flashlightStartedMs = flashlightActive ? millis() : 0;
   wakeLight(flashlightActive);
-  setLcdRows(flashlightActive ? "FLASHLIGHT ON" : "FLASHLIGHT OFF",
-             flashlightActive ? "AUTO-OFF 10 MIN" : "BOTH RELAYS OFF");
-  Serial.printf("[flashlight] %s (both relays).\n", flashlightActive ? "ON" : "OFF");
+  showLcdNotice(flashlightActive ? "Flashlight ON" : "Flashlight OFF",
+                flashlightActive ? "Auto-off 10 min" : "");
+  Serial.printf("[flashlight] %s (light relay).\n", flashlightActive ? "ON" : "OFF");
 }
 
 void updateFlashlight() {
@@ -2001,8 +1984,18 @@ void startGymTimer();
 void startEvening();
 void startDinnerFlow();
 void startSleepRoutine();
+void resumeInterrupted(bool finished);
+uint8_t diagnosticPressedMask();
+bool needsNoConfirmation(State s);
+const char *shortStepName(State s);
+void afterOrganizePomodoro();
+void afterNormalWorkPomodoro();
+void startAppropriateWorkBreak();
+bool selectManualClock();
+void chooseStartScreen();
 void finishSleep();
 void serviceUartConsole();
+void serviceMenuTimeout();
 void startMealTimer(State timerState, const String &label);
 void updateTimer();
 void handleButton(Button button);
@@ -2013,6 +2006,7 @@ void transition(State next) {
   state = next;
   saved.state = static_cast<uint16_t>(next);
   enterState(next);
+  saveProgress(); // Saves the step we ended on (alarms and waits included).
 }
 
 void prompt(State id, const String &message, State onD, State onC) {
@@ -2088,6 +2082,7 @@ void runAlarmPattern() {
 }
 
 void startRepeatingAlarm() {
+  dismissOverlays();
   flashlightActive = false;
   flashlightStartedMs = 0;
   wakeLight(false);
@@ -2103,6 +2098,7 @@ void stopAllAlarmOutputs() {
 }
 
 void wakeAlarmStart() {
+  dismissOverlays();
   flashlightActive = false;
   flashlightStartedMs = 0;
   wakeAlarmActive = true;
@@ -2114,7 +2110,7 @@ void wakeAlarmStart() {
   wakeBlinkOn = true;
   wakeLight(false);
   speakerStop();
-  showMessage("WAKEUP!!! / PRESS D WHEN DONE");
+  showMessage("WAKEUP!!! / PRESS Y WHEN DONE");
   state = State::WAKE_ALARM;
   saved.state = static_cast<uint16_t>(state);
   saveProgress();
@@ -2257,7 +2253,7 @@ void afterPrayerDone() {
   tm local{};
   if (currentPrayerIndex == 1 && saved.lunchDecision == 0 && getLocalTimeSafe(local)) {
     if (secondsSinceLocalMidnight(local) + Config::MEAL_RECOMMENDED_MINUTES * 60UL <= Config::WORK_CUTOFF * 60UL) {
-      prompt(State::LUNCH_ASK, "DO YOU WANT TO EAT LUNCH? PRESS D FOR YES, C FOR NO",
+      prompt(State::LUNCH_ASK, "DO YOU WANT TO EAT LUNCH? PRESS Y FOR YES, Z FOR NO",
              State::LUNCH_FOOD, State::PRAYER_PROMPT);
       return;
     }
@@ -2299,7 +2295,7 @@ void beginFlowB() {
   saveProgress();
   if (flagSet(PF_GYMLIB_COMPLETE)) { startEvening(); return; }
   prompt(State::FLOWB_HOME_OUTSIDE,
-         "ARE YOU HOME OR OUTSIDE? PRESS D FOR HOME, C FOR OUTSIDE",
+         "ARE YOU HOME OR OUTSIDE? PRESS Y FOR HOME, Z FOR OUTSIDE",
          State::PREP_BATH, State::FLOWB_GYM_CLOTHES);
 }
 
@@ -2322,7 +2318,7 @@ void beginFlowC() {
   saved.flags |= PF_DAY_STARTED;
   saveProgress();
   if (locationState == Location::OUTSIDE) {
-    prompt(State::EVENING_HOME, "GO HOME. PRESS D WHEN HOME", State::EVENING_PRAY_QUESTION,
+    prompt(State::EVENING_HOME, "GO HOME. PRESS Y WHEN HOME", State::EVENING_PRAY_QUESTION,
            State::EVENING_HOME);
   } else {
     transition(State::EVENING_PRAY_QUESTION);
@@ -2331,6 +2327,7 @@ void beginFlowC() {
 
 void beginSelectedFlow() {
   startWindowCountdown = false;
+  if (flagSet(PF_SLEEP_COMPLETE)) { transition(State::SLEEP_SCREEN); return; }
   tm local{};
   if (!getLocalTimeSafe(local)) {
     showMessage("TIME NOT SET / CONNECT WIFI OR CHECK CLOCK");
@@ -2352,7 +2349,7 @@ void beginFlowAAfterBootResume() {
 void beginFlowBFromOutside() {
   if (todayIsGymDay()) {
     prompt(State::FLOWB_GYM_CLOTHES,
-           "ARE YOU WEARING YOUR GYM CLOTHES? PRESS D FOR YES, C FOR NO",
+           "ARE YOU WEARING YOUR GYM CLOTHES? PRESS Y FOR YES, Z FOR NO",
            State::GO_PARK, State::FLOWB_CHANGE_GYM);
   } else {
     transition(State::GO_PARK);
@@ -2374,8 +2371,6 @@ void startRelaxation() {
   if (duration > available) duration = available;
   relaxEndEpoch = now + duration;
   startCountdown(State::RELAX_TIMER, duration, "RELAX FOR");
-  showMessage("RELAX FOR " + String((duration + 59) / 60) + " MINS / REMAINING " +
-              String((duration + 59) / 60) + "m");
 }
 
 void afterRelaxation() {
@@ -2386,7 +2381,7 @@ void afterRelaxation() {
   if (enoughForHomeTrip) {
     locationState = Location::OUTSIDE;
     prompt(State::RETURN_HOME_AFTER_RELAX,
-           "1. GET BACK HOME 2. CHANGE CLOTHES / PRESS D WHEN DONE",
+           "1. GET BACK HOME 2. CHANGE CLOTHES / PRESS Y WHEN DONE",
            State::ORG_QUESTION, State::RETURN_HOME_AFTER_RELAX);
   } else {
     relaxWillSkipHome = true;
@@ -2422,11 +2417,6 @@ void startWorkPomodoro() {
   State timerState = State::POMO_TIMER;
   startCountdown(timerState, Config::POMODORO_MINUTES * 60UL,
                  workContext == WorkContext::ORGANIZE ? "ORGANIZE" : "WORK FOR");
-  if (workContext == WorkContext::ORGANIZE) {
-    showMessage("ORGANIZE FOR / " + String(Config::POMODORO_MINUTES) + "m - POMO RUNNING");
-  } else {
-    showMessage("WORK FOR / " + String(Config::POMODORO_MINUTES) + "m - POMO RUNNING");
-  }
 }
 
 void workOver() {
@@ -2464,7 +2454,7 @@ void startGateWait() {
   time_t now = nowEpoch();
   uint16_t minuteNow = currentMinuteOfDay(local);
   if (minuteNow >= Config::GYM_GATE) {
-    prompt(State::CALL_ASK, "DO YOU WANT TO TALK WITH HER TODAY? PRESS D FOR YES, C FOR NO",
+    prompt(State::CALL_ASK, "DO YOU WANT TO TALK WITH HER TODAY? PRESS Y FOR YES, Z FOR NO",
            State::CALL_TIMER, State::VENUE_START);
   } else {
     uint16_t remaining = Config::GYM_GATE - minuteNow;
@@ -2511,7 +2501,7 @@ void startDinnerFlow() {
     transition(State::DINNER_FOOD);
     return;
   }
-  prompt(State::DINNER_ASK, "ARE YOU HUNGRY? PRESS D FOR YES, C FOR NO",
+  prompt(State::DINNER_ASK, "ARE YOU HUNGRY? PRESS Y FOR YES, Z FOR NO",
          State::DINNER_FOOD, State::SLEEP_STEP_1);
 }
 
@@ -2541,23 +2531,31 @@ void enterState(State next) {
       break;
     case State::START_PROMPT: {
       timerMode = TimerMode::NONE;
-      showMessage("PRESS D TO START YOUR DAY");
+      showMessage("PRESS Y TO START YOUR DAY");
+      {
+        PrayerDay day{};
+        tm local{};
+        if (getLocalTimeSafe(local) && !prayerTimes.find(makeDateKey(local), day)) {
+          setLcdRows("No prayer data", "Y=Start day");
+        }
+      }
       break;
     }
     case State::RESUME_PROMPT:
       prompt(State::RESUME_PROMPT,
-             "YOUR DAY IS IN PROGRESS. PRESS D TO CONTINUE, PRESS C FOR A FRESH START",
+             "YOUR DAY IS IN PROGRESS. PRESS Y TO CONTINUE, PRESS Z FOR A FRESH START",
              State::RESUME_STEP, State::START_PROMPT);
       break;
     case State::RESUME_STEP: {
       String stepName = stateName(static_cast<State>(saved.interruptedState));
       prompt(State::RESUME_STEP,
-             "POWER WAS LOST DURING: " + stepName + ". DID YOU FINISH IT? PRESS D FOR YES, C TO REPEAT IT",
+             "POWER WAS LOST DURING: " + stepName + ". DID YOU FINISH IT? PRESS Y FOR YES, Z TO REPEAT IT",
              State::START_PROMPT, State::START_PROMPT);
+      setLcdRows(shortStepName(static_cast<State>(saved.interruptedState)), "Done? Y=Yes Z=No");
       break;
     }
     case State::SHOWER:
-      prompt(State::SHOWER, "SHOWER / COME BACK / GET DRY / PRESS D WHEN DONE",
+      prompt(State::SHOWER, "SHOWER / COME BACK / GET DRY / PRESS Y WHEN DONE",
              State::GET_READY, State::SHOWER);
       break;
     case State::GET_READY: {
@@ -2574,7 +2572,7 @@ void enterState(State next) {
       wakeClothesAreGymSuit = getLocalTimeSafe(today) && isGymDay(today) && relaxWillSkipHome;
       String first = wakeClothesAreGymSuit ? "WEAR YOUR GYM SUIT" : "WEAR OUTSIDE CLOTHES";
       prompt(State::GET_READY,
-             "1. " + first + " 2. GO TO BATH 3. GET WUDU / PRESS D WHEN READY",
+             "1. " + first + " 2. GO TO BATH 3. GET WUDU / PRESS Y WHEN READY",
              State::WAIT_FAJR, State::GET_READY);
       break;
     }
@@ -2582,7 +2580,8 @@ void enterState(State next) {
       PrayerDay day{};
       tm local{};
       if (!getLocalTimeSafe(local) || !prayerTimes.find(makeDateKey(local), day)) {
-        showMessage("NO PRAYER DATA / CHECK YEARLY CSV");
+        currentMessage = "No Fajr time / Y=Continue";
+        setLcdRows("No Fajr time", "Y=Continue");
         break;
       }
       uint16_t nowMinute = currentMinuteOfDay(local);
@@ -2595,7 +2594,7 @@ void enterState(State next) {
       break;
     }
     case State::FAJR_PRAYER:
-      prompt(State::FAJR_PRAYER, "DO FAJR PRAYER / PRESS D WHEN DONE",
+      prompt(State::FAJR_PRAYER, "DO FAJR PRAYER / PRESS Y WHEN DONE",
              State::GYM_CLOTHES_RECHECK, State::FAJR_PRAYER);
       break;
     case State::GYM_CLOTHES_RECHECK: {
@@ -2609,7 +2608,7 @@ void enterState(State next) {
         bool noHome = endSeconds > lastHomeTripStart;
         if (noHome && !wakeClothesAreGymSuit) {
           prompt(State::GYM_CLOTHES_RECHECK,
-                 "CHANGE INTO YOUR GYM SUIT NOW. YOU WILL NOT COME BACK HOME BEFORE THE GYM. PRESS D WHEN DONE",
+                 "CHANGE INTO YOUR GYM SUIT NOW. YOU WILL NOT COME BACK HOME BEFORE THE GYM. PRESS Y WHEN DONE",
                  State::GO_NATURE, State::GYM_CLOTHES_RECHECK);
           break;
         }
@@ -2619,7 +2618,7 @@ void enterState(State next) {
     }
     case State::GO_NATURE:
       prompt(State::GO_NATURE,
-             "GO TO NATURE: 1. PUT ON YOUR SHOES 2. GO TO A GRASSY PLACE / PRESS D ONLY WHEN YOUR SHOES TOUCH THE GRASS",
+             "GO TO NATURE: 1. PUT ON YOUR SHOES 2. GO TO A GRASSY PLACE / PRESS Y ONLY WHEN YOUR SHOES TOUCH THE GRASS",
              State::RELAX_TIMER, State::GO_NATURE);
       break;
     case State::RELAX_TIMER:
@@ -2627,112 +2626,112 @@ void enterState(State next) {
       break;
     case State::RELAX_ALARM:
       startRepeatingAlarm();
-      showMessage("RELAXED ENOUGH! / PRESS D TO SILENCE THIS ALARM AND CONTINUE");
+      showMessage("RELAXED ENOUGH! / PRESS Y TO SILENCE THIS ALARM AND CONTINUE");
       break;
     case State::RETURN_HOME_AFTER_RELAX:
       prompt(State::RETURN_HOME_AFTER_RELAX,
-             "1. GET BACK HOME 2. CHANGE CLOTHES / PRESS D WHEN DONE",
+             "1. GET BACK HOME 2. CHANGE CLOTHES / PRESS Y WHEN DONE",
              State::ORG_QUESTION, State::RETURN_HOME_AFTER_RELAX);
       break;
     case State::ORG_QUESTION:
-      prompt(State::ORG_QUESTION, "DOES YOUR ROOM NEED ORGANIZATION? PRESS C FOR YES, D FOR NO",
-             State::MASTER_ENTRY, State::ORG_START);
+      prompt(State::ORG_QUESTION, "DOES YOUR ROOM NEED ORGANIZATION? PRESS Y FOR YES, Z FOR NO",
+             State::ORG_START, State::MASTER_ENTRY);
       break;
     case State::ORG_START:
       if (!workCanFit(Config::POMODORO_MINUTES)) { workOver(); break; }
-      prompt(State::ORG_START, "1. START ORGANIZING 2. YOUR ROOM / PRESS D WHEN STARTED",
+      prompt(State::ORG_START, "1. START ORGANIZING 2. YOUR ROOM / PRESS Y WHEN STARTED",
              State::POMO_TIMER, State::ORG_START);
       break;
     case State::MASTER_ENTRY:
-      prompt(State::MASTER_ENTRY, "GRAB YOUR MASTERPLAN AND PRESS D. IF YOU DIDN'T MAKE IT OR LOST IT, PRESS C",
+      prompt(State::MASTER_ENTRY, "GRAB YOUR MASTERPLAN AND PRESS Y. IF YOU DIDN'T MAKE IT OR LOST IT, PRESS Z",
              State::MASTER_REVIEW_GOAL, State::MASTER_BUILD_0);
       break;
     case State::MASTER_REVIEW_GOAL:
-      prompt(State::MASTER_REVIEW_GOAL, "IS YOUR BIGGEST LIFE GOAL STILL YOUR GOAL? PRESS D YES, C NO",
+      prompt(State::MASTER_REVIEW_GOAL, "IS YOUR BIGGEST LIFE GOAL STILL YOUR GOAL? PRESS Y YES, Z NO",
              State::MASTER_REVIEW_HORIZONS, State::MASTER_BUILD_0);
       break;
     case State::MASTER_REVIEW_HORIZONS:
-      prompt(State::MASTER_REVIEW_HORIZONS, "DO YOUR HORIZONS NEED TO CHANGE? PRESS D NO, C YES",
-             State::MASTER_REVIEW_HORIZON_CURRENT, State::MASTER_BUILD_0);
+      prompt(State::MASTER_REVIEW_HORIZONS, "DO YOUR HORIZONS NEED TO CHANGE? PRESS Y YES, Z NO",
+             State::MASTER_BUILD_0, State::MASTER_REVIEW_HORIZON_CURRENT);
       break;
     case State::MASTER_REVIEW_HORIZON_CURRENT:
-      prompt(State::MASTER_REVIEW_HORIZON_CURRENT, "IS THE HORIZON MARKED WITH A LINE STILL CURRENT? PRESS D YES, C IT IS DONE",
+      prompt(State::MASTER_REVIEW_HORIZON_CURRENT, "IS THE HORIZON MARKED WITH A LINE STILL CURRENT? PRESS Y YES, Z IT IS DONE",
              State::MASTER_MILESTONES, State::MASTER_MARK_HORIZON_DONE);
       break;
     case State::MASTER_MARK_HORIZON_DONE:
-      prompt(State::MASTER_MARK_HORIZON_DONE, "WRITE DONE! BESIDE IT. DO NOT CROSS IT OUT. MARK THE NEW CURRENT HORIZON. PRESS D WHEN DONE",
+      prompt(State::MASTER_MARK_HORIZON_DONE, "WRITE DONE! BESIDE IT. DO NOT CROSS IT OUT. MARK THE NEW CURRENT HORIZON. PRESS Y WHEN DONE",
              State::MASTER_MILESTONES, State::MASTER_MARK_HORIZON_DONE);
       break;
     case State::MASTER_MILESTONES:
-      prompt(State::MASTER_MILESTONES, "IS THE CURRENT HORIZON'S MILESTONE LIST UP TO DATE? PRESS D YES, C NO",
+      prompt(State::MASTER_MILESTONES, "IS THE CURRENT HORIZON'S MILESTONE LIST UP TO DATE? PRESS Y YES, Z NO",
              State::MASTER_REVIEW_MILESTONE_CURRENT, State::MASTER_WRITE_MILESTONES);
       break;
     case State::MASTER_WRITE_MILESTONES:
-      prompt(State::MASTER_WRITE_MILESTONES, "WRITE OR UPDATE THE MILESTONES FOR THIS HORIZON. PRESS D WHEN DONE",
+      prompt(State::MASTER_WRITE_MILESTONES, "WRITE OR UPDATE THE MILESTONES FOR THIS HORIZON. PRESS Y WHEN DONE",
              State::MASTER_REVIEW_MILESTONE_CURRENT, State::MASTER_WRITE_MILESTONES);
       break;
     case State::MASTER_REVIEW_MILESTONE_CURRENT:
-      prompt(State::MASTER_REVIEW_MILESTONE_CURRENT, "IS THE MILESTONE MARKED WITH A LINE STILL CURRENT? PRESS D YES, C IT IS DONE",
+      prompt(State::MASTER_REVIEW_MILESTONE_CURRENT, "IS THE MILESTONE MARKED WITH A LINE STILL CURRENT? PRESS Y YES, Z IT IS DONE",
              State::MASTER_TASKS, State::MASTER_MARK_MILESTONE_DONE);
       break;
     case State::MASTER_MARK_MILESTONE_DONE:
-      prompt(State::MASTER_MARK_MILESTONE_DONE, "WRITE DONE! BESIDE IT. DO NOT CROSS IT OUT. MARK THE NEW CURRENT MILESTONE. PRESS D WHEN DONE",
+      prompt(State::MASTER_MARK_MILESTONE_DONE, "WRITE DONE! BESIDE IT. DO NOT CROSS IT OUT. MARK THE NEW CURRENT MILESTONE. PRESS Y WHEN DONE",
              State::MASTER_TASKS, State::MASTER_MARK_MILESTONE_DONE);
       break;
     case State::MASTER_TASKS:
-      prompt(State::MASTER_TASKS, "DO YOU HAVE A TASK LIST FOR THE CURRENT MILESTONE? PRESS D YES, C NO",
+      prompt(State::MASTER_TASKS, "DO YOU HAVE A TASK LIST FOR THE CURRENT MILESTONE? PRESS Y YES, Z NO",
              State::MASTER_SUCCESS, State::MASTER_WRITE_TASKS);
       break;
     case State::MASTER_WRITE_TASKS:
-      prompt(State::MASTER_WRITE_TASKS, "WRITE THE TASK LIST FOR THE CURRENT MILESTONE. PRESS D WHEN DONE",
+      prompt(State::MASTER_WRITE_TASKS, "WRITE THE TASK LIST FOR THE CURRENT MILESTONE. PRESS Y WHEN DONE",
              State::MASTER_SUCCESS, State::MASTER_WRITE_TASKS);
       break;
     case State::MASTER_BUILD_0:
-      prompt(State::MASTER_BUILD_0, "PREPARE A PEN, PAPER AND A CLEAN, SEMI-QUIET PLACE. PRESS D WHEN READY",
+      prompt(State::MASTER_BUILD_0, "PREPARE A PEN, PAPER AND A CLEAN, SEMI-QUIET PLACE. PRESS Y WHEN READY",
              State::MASTER_BUILD_1, State::MASTER_BUILD_0);
       break;
     case State::MASTER_BUILD_1:
-      prompt(State::MASTER_BUILD_1, "WRITE 'MASTERPLAN' AT THE TOP OF THE PAGE. PRESS D WHEN DONE",
+      prompt(State::MASTER_BUILD_1, "WRITE 'MASTERPLAN' AT THE TOP OF THE PAGE. PRESS Y WHEN DONE",
              State::MASTER_BUILD_2, State::MASTER_BUILD_1);
       break;
     case State::MASTER_BUILD_2:
-      prompt(State::MASTER_BUILD_2, "WRITE YOUR BIGGEST GOAL. PRESS D WHEN DONE",
+      prompt(State::MASTER_BUILD_2, "WRITE YOUR BIGGEST GOAL. PRESS Y WHEN DONE",
              State::MASTER_BUILD_3, State::MASTER_BUILD_2);
       break;
     case State::MASTER_BUILD_3:
-      prompt(State::MASTER_BUILD_3, "WRITE YOUR HORIZONS, EACH WITH A START DATE AND DURATION. PRESS D WHEN DONE",
+      prompt(State::MASTER_BUILD_3, "WRITE YOUR HORIZONS, EACH WITH A START DATE AND DURATION. PRESS Y WHEN DONE",
              State::MASTER_BUILD_4, State::MASTER_BUILD_3);
       break;
     case State::MASTER_BUILD_4:
-      prompt(State::MASTER_BUILD_4, "MARK THE CURRENT HORIZON WITH A LINE. PRESS D WHEN DONE",
+      prompt(State::MASTER_BUILD_4, "MARK THE CURRENT HORIZON WITH A LINE. PRESS Y WHEN DONE",
              State::MASTER_BUILD_5, State::MASTER_BUILD_4);
       break;
     case State::MASTER_BUILD_5:
-      prompt(State::MASTER_BUILD_5, "WRITE THE MILESTONES FOR THE CURRENT HORIZON. PRESS D WHEN DONE",
+      prompt(State::MASTER_BUILD_5, "WRITE THE MILESTONES FOR THE CURRENT HORIZON. PRESS Y WHEN DONE",
              State::MASTER_BUILD_6, State::MASTER_BUILD_5);
       break;
     case State::MASTER_BUILD_6:
-      prompt(State::MASTER_BUILD_6, "MARK THE CURRENT MILESTONE WITH A LINE. PRESS D WHEN DONE",
+      prompt(State::MASTER_BUILD_6, "MARK THE CURRENT MILESTONE WITH A LINE. PRESS Y WHEN DONE",
              State::MASTER_BUILD_7, State::MASTER_BUILD_6);
       break;
     case State::MASTER_BUILD_7:
-      prompt(State::MASTER_BUILD_7, "COMPILE THE TASK LIST FOR THE CURRENT MILESTONE. PRESS D WHEN DONE",
+      prompt(State::MASTER_BUILD_7, "COMPILE THE TASK LIST FOR THE CURRENT MILESTONE. PRESS Y WHEN DONE",
              State::MASTER_SUCCESS, State::MASTER_BUILD_7);
       break;
     case State::MASTER_SUCCESS:
-      prompt(State::MASTER_SUCCESS, "Well Done! Now you have a map. Work according to it, work on your task list daily, and finish it as soon as possible! JUST PRESS D FOR NO REASON!",
+      prompt(State::MASTER_SUCCESS, "Well Done! Now you have a map. Work according to it, work on your task list daily, and finish it as soon as possible! JUST PRESS Y FOR NO REASON!",
              State::MASTER_WALL_1, State::MASTER_WALL_1);
       break;
     case State::MASTER_WALL_1:
-      prompt(State::MASTER_WALL_1, "PUT A4 PAPER 1 ON WALL: MAIN GOAL AND HORIZONS. PRESS D WHEN DONE",
+      prompt(State::MASTER_WALL_1, "PUT A4 PAPER 1 ON WALL: MAIN GOAL AND HORIZONS. PRESS Y WHEN DONE",
              State::MASTER_WALL_2, State::MASTER_WALL_1);
       break;
     case State::MASTER_WALL_2:
-      prompt(State::MASTER_WALL_2, "PUT A4 PAPER 2 ON WALL: CURRENT HORIZON MILESTONES. PRESS D WHEN DONE",
+      prompt(State::MASTER_WALL_2, "PUT A4 PAPER 2 ON WALL: CURRENT HORIZON MILESTONES. PRESS Y WHEN DONE",
              State::MASTER_WALL_3, State::MASTER_WALL_2);
       break;
     case State::MASTER_WALL_3:
-      prompt(State::MASTER_WALL_3, "PUT A4 PAPER 3 ON WALL: CURRENT MILESTONE TASKS. PRESS D WHEN DONE",
+      prompt(State::MASTER_WALL_3, "PUT A4 PAPER 3 ON WALL: CURRENT MILESTONE TASKS. PRESS Y WHEN DONE",
              State::WORK_START, State::MASTER_WALL_3);
       break;
     case State::WORK_PRECHECK:
@@ -2740,47 +2739,44 @@ void enterState(State next) {
       break;
     case State::WORK_START:
       if (!workCanFit(Config::POMODORO_MINUTES)) { workOver(); break; }
-      prompt(State::WORK_START, "1. START WORKING / PRESS D WHEN STARTED", State::POMO_TIMER, State::WORK_START);
+      prompt(State::WORK_START, "1. START WORKING / PRESS Y WHEN STARTED", State::POMO_TIMER, State::WORK_START);
       break;
     case State::POMO_TIMER:
       if (timerMode != TimerMode::COUNTDOWN) startWorkPomodoro();
       break;
     case State::POMO_ALARM:
       startRepeatingAlarm();
-      showMessage("POMO COMPLETE / PRESS D TO STOP ALARM AND START BREAK");
+      showMessage("POMO COMPLETE / PRESS Y TO STOP ALARM AND START BREAK");
       break;
     case State::POMO_BREAK:
       if (timerMode != TimerMode::COUNTDOWN) {
         uint16_t breakMinutes = (saved.workSessionsDone > 0 && saved.workSessionsDone % 4 == 0) ? Config::LONG_BREAK_MINUTES : Config::SHORT_BREAK_MINUTES;
         startCountdown(State::POMO_BREAK, breakMinutes * 60UL, "POMO BREAK");
       }
-      showMessage("POMO BREAK !!! - STOP DOING ANYTHING / REMAINING: " + String((timerDurationMs / 60000UL)) + "m");
       break;
     case State::PRAYER_PROMPT:
       showMessage(prayerMessage(currentPrayerIndex));
       break;
     case State::LUNCH_ASK:
-      prompt(State::LUNCH_ASK, "DO YOU WANT TO EAT LUNCH? PRESS D FOR YES, C FOR NO",
+      prompt(State::LUNCH_ASK, "DO YOU WANT TO EAT LUNCH? PRESS Y FOR YES, Z FOR NO",
              State::LUNCH_FOOD, State::PRAYER_PROMPT);
       break;
     case State::LUNCH_FOOD:
-      prompt(State::LUNCH_FOOD, "DO YOU HAVE FOOD READY? PRESS D: I HAVE FOOD, C: I MUST COOK",
+      prompt(State::LUNCH_FOOD, "DO YOU HAVE FOOD READY? PRESS Y: I HAVE FOOD, Z: I MUST COOK",
              State::LUNCH_START_EAT, State::LUNCH_COOK);
       break;
     case State::LUNCH_COOK:
       if (timerMode != TimerMode::COUNT_UP) startStopwatch(State::LUNCH_COOK, "COOKING LUNCH", Config::MEAL_RECOMMENDED_MINUTES);
-      showMessage("COOKING LUNCH / 0m/25m - PRESS D WHEN DONE");
       break;
     case State::LUNCH_START_EAT:
-      prompt(State::LUNCH_START_EAT, "PRESS D WHEN YOU STARTED EATING",
+      prompt(State::LUNCH_START_EAT, "PRESS Y WHEN YOU STARTED EATING",
              State::LUNCH_EAT, State::LUNCH_START_EAT);
       break;
     case State::LUNCH_EAT:
       if (timerMode != TimerMode::COUNT_UP) startStopwatch(State::LUNCH_EAT, "EATING LUNCH", Config::MEAL_RECOMMENDED_MINUTES);
-      showMessage("EATING LUNCH / 0m/25m - PRESS D WHEN DONE");
       break;
     case State::FLOWB_HOME_OUTSIDE:
-      prompt(State::FLOWB_HOME_OUTSIDE, "ARE YOU HOME OR OUTSIDE? PRESS D FOR HOME, C FOR OUTSIDE",
+      prompt(State::FLOWB_HOME_OUTSIDE, "ARE YOU HOME OR OUTSIDE? PRESS Y FOR HOME, Z FOR OUTSIDE",
              State::PREP_BATH, State::FLOWB_GYM_CLOTHES);
       break;
     case State::FLOWB_GYM_CLOTHES:
@@ -2788,31 +2784,31 @@ void enterState(State next) {
       break;
     case State::FLOWB_CHANGE_GYM:
       prompt(State::FLOWB_CHANGE_GYM,
-             "GO HOME, CHANGE INTO GYM SUIT, THEN GO TO THE GRASS PARK. PRESS D WHEN AT THE GRASS",
+             "GO HOME, CHANGE INTO GYM SUIT, THEN GO TO THE GRASS PARK. PRESS Y WHEN AT THE GRASS",
              State::GO_PARK, State::FLOWB_CHANGE_GYM);
       break;
     case State::PREP_BATH:
-      prompt(State::PREP_BATH, "GO TO BATH / PRESS D WHEN DONE", State::PREP_CLOTHES, State::PREP_BATH);
+      prompt(State::PREP_BATH, "GO TO BATH / PRESS Y WHEN DONE", State::PREP_CLOTHES, State::PREP_BATH);
       break;
     case State::PREP_CLOTHES:
       prompt(State::PREP_CLOTHES,
              todayIsGymDay()
-               ? "WEAR YOUR GYM SUIT / PRESS D WHEN DONE"
-               : "WEAR YOUR FORMAL OUTFIT / PRESS D WHEN DONE",
+               ? "WEAR YOUR GYM SUIT / PRESS Y WHEN DONE"
+               : "WEAR YOUR FORMAL OUTFIT / PRESS Y WHEN DONE",
              State::GO_PARK, State::PREP_CLOTHES);
       break;
     case State::GO_PARK:
       prompt(State::GO_PARK,
              todayIsGymDay()
-               ? "GO TO GRASS PARK NEAR GYM / PRESS D WHEN YOU REACHED THERE"
-               : "GO TO LIBRARY PARK / PRESS D WHEN YOU REACHED THERE",
+               ? "GO TO GRASS PARK NEAR GYM / PRESS Y WHEN YOU REACHED THERE"
+               : "GO TO LIBRARY PARK / PRESS Y WHEN YOU REACHED THERE",
              State::WAIT_GATE, State::GO_PARK);
       break;
     case State::WAIT_GATE:
       startGateWait();
       break;
     case State::CALL_ASK:
-      prompt(State::CALL_ASK, "DO YOU WANT TO TALK WITH HER TODAY? PRESS D FOR YES, C FOR NO",
+      prompt(State::CALL_ASK, "DO YOU WANT TO TALK WITH HER TODAY? PRESS Y FOR YES, Z FOR NO",
              State::CALL_TIMER, State::VENUE_START);
       break;
     case State::CALL_TIMER:
@@ -2820,19 +2816,18 @@ void enterState(State next) {
       break;
     case State::CALL_BREAK:
       if (timerMode != TimerMode::COUNTDOWN) startCountdown(State::CALL_BREAK, Config::SHORT_BREAK_MINUTES * 60UL, "CALL BREAK");
-      showMessage("CALL BREAK - YOU CAN KEEP TALKING / PRESS D IF YOU ENDED THE CALL");
       break;
     case State::CALL_ALARM:
       startRepeatingAlarm();
-      showMessage("END THE CALL NOW / PRESS D TO STOP ALARM");
+      showMessage("END THE CALL NOW / PRESS Y TO STOP ALARM");
       break;
     case State::CALL_AGAIN:
-      prompt(State::CALL_AGAIN, "TALK WITH HER AGAIN? PRESS D FOR YES, C FOR NO",
+      prompt(State::CALL_AGAIN, "TALK WITH HER AGAIN? PRESS Y FOR YES, Z FOR NO",
              State::CALL_TIMER, State::VENUE_START);
       break;
     case State::VENUE_START:
       prompt(State::VENUE_START,
-             "GET INSIDE THE " + selectedActivity() + ". PRESS D WHEN YOU STARTED " +
+             "GET INSIDE THE " + selectedActivity() + ". PRESS Y WHEN YOU STARTED " +
              (selectedActivity() == "GYM" ? "WORKOUT" : "READING"),
              State::GYM_TIMER, State::VENUE_START);
       break;
@@ -2841,71 +2836,68 @@ void enterState(State next) {
       break;
     case State::GYM_ALARM:
       startRepeatingAlarm();
-      showMessage("SESSION COMPLETE / PRESS D TO STOP ALARM AND START BREAK");
+      showMessage("SESSION COMPLETE / PRESS Y TO STOP ALARM AND START BREAK");
       break;
     case State::GYM_BREAK:
       if (timerMode != TimerMode::COUNTDOWN) startCountdown(State::GYM_BREAK, Config::SHORT_BREAK_MINUTES * 60UL, "POMO BREAK");
-      showMessage("POMO BREAK !!! - STOP DOING ANYTHING / REMAINING: 5m");
       break;
     case State::GYM_CONTINUE:
-      prompt(State::GYM_CONTINUE, "DO YOU WANT TO CONTINUE? PRESS D FOR YES, C FOR NO",
+      prompt(State::GYM_CONTINUE, "DO YOU WANT TO CONTINUE? PRESS Y FOR YES, Z FOR NO",
              State::GYM_TIMER, State::RETURN_HOME_AFTER_GYM);
       break;
     case State::RETURN_HOME_AFTER_GYM:
       prompt(State::RETURN_HOME_AFTER_GYM,
-             "GO BACK HOME / CHANGE YOUR CLOTHES / PRESS D WHEN CHANGED CLOTHES",
+             "GO BACK HOME / CHANGE YOUR CLOTHES / PRESS Y WHEN CHANGED CLOTHES",
              State::EVENING_PRAY_QUESTION, State::RETURN_HOME_AFTER_GYM);
       break;
     case State::EVENING_HOME:
-      prompt(State::EVENING_HOME, "GO HOME. PRESS D WHEN HOME",
+      prompt(State::EVENING_HOME, "GO HOME. PRESS Y WHEN HOME",
              State::EVENING_PRAY_QUESTION, State::EVENING_HOME);
       break;
     case State::EVENING_PRAY_QUESTION:
       prompt(State::EVENING_PRAY_QUESTION,
-             "CAN YOU PRAY TONIGHT? PRESS D FOR YES, C IF YOU NEED A SHOWER (GHUSL) FIRST",
+             "CAN YOU PRAY TONIGHT? PRESS Y FOR YES, Z IF YOU NEED A SHOWER (GHUSL) FIRST",
              State::DINNER_ASK, State::DINNER_ASK);
       break;
     case State::DINNER_ASK:
       startDinnerFlow();
       break;
     case State::DINNER_FOOD:
-      prompt(State::DINNER_FOOD, "DO YOU HAVE FOOD READY? PRESS D: I HAVE FOOD, C: I MUST COOK",
+      prompt(State::DINNER_FOOD, "DO YOU HAVE FOOD READY? PRESS Y: I HAVE FOOD, Z: I MUST COOK",
              State::DINNER_START_EAT, State::DINNER_COOK);
       break;
     case State::DINNER_COOK:
       if (timerMode != TimerMode::COUNT_UP) startStopwatch(State::DINNER_COOK, "COOKING DINNER", Config::MEAL_RECOMMENDED_MINUTES);
-      showMessage("COOKING DINNER / 0m/25m - PRESS D WHEN DONE");
       break;
     case State::DINNER_START_EAT:
-      prompt(State::DINNER_START_EAT, "PRESS D WHEN YOU STARTED DINNER",
+      prompt(State::DINNER_START_EAT, "PRESS Y WHEN YOU STARTED DINNER",
              State::DINNER_EAT, State::DINNER_START_EAT);
       break;
     case State::DINNER_EAT:
       if (timerMode != TimerMode::COUNT_UP) startStopwatch(State::DINNER_EAT, "EATING DINNER", Config::MEAL_RECOMMENDED_MINUTES);
-      showMessage("EATING DINNER / 0m/25m - PRESS D WHEN DONE");
       break;
     case State::SLEEP_STEP_1:
-      prompt(State::SLEEP_STEP_1, "POWER OFF YOUR PC AND ALL ELECTRONICS / PRESS D WHEN DONE",
+      prompt(State::SLEEP_STEP_1, "POWER OFF YOUR PC AND ALL ELECTRONICS / PRESS Y WHEN DONE",
              State::SLEEP_STEP_2, State::SLEEP_STEP_1);
       break;
     case State::SLEEP_STEP_2:
-      prompt(State::SLEEP_STEP_2, "DRINK HALF GLASS OF WATER / RINSE MOUTH AND BRUSH TEETH / PRESS D WHEN DONE",
+      prompt(State::SLEEP_STEP_2, "DRINK HALF GLASS OF WATER / RINSE MOUTH AND BRUSH TEETH / PRESS Y WHEN DONE",
              State::SLEEP_STEP_3, State::SLEEP_STEP_2);
       break;
     case State::SLEEP_STEP_3:
-      prompt(State::SLEEP_STEP_3, "GO PEE (BATHROOM) / PRESS D WHEN DONE",
+      prompt(State::SLEEP_STEP_3, "GO PEE (BATHROOM) / PRESS Y WHEN DONE",
              State::SLEEP_STEP_4, State::SLEEP_STEP_3);
       break;
     case State::SLEEP_STEP_4:
-      prompt(State::SLEEP_STEP_4, "MAKE YOUR BED: ARRANGE PILLOWS AND TIDY IT UP / PRESS D WHEN DONE",
+      prompt(State::SLEEP_STEP_4, "MAKE YOUR BED: ARRANGE PILLOWS AND TIDY IT UP / PRESS Y WHEN DONE",
              State::SLEEP_STEP_5, State::SLEEP_STEP_4);
       break;
     case State::SLEEP_STEP_5:
-      prompt(State::SLEEP_STEP_5, "PUT DEVICE ON NEAR TABLE AND MAKE SURE IT IS PLUGGED IN / PRESS D WHEN DONE",
+      prompt(State::SLEEP_STEP_5, "PUT DEVICE ON NEAR TABLE AND MAKE SURE IT IS PLUGGED IN / PRESS Y WHEN DONE",
              State::SLEEP_STEP_6, State::SLEEP_STEP_5);
       break;
     case State::SLEEP_STEP_6:
-      prompt(State::SLEEP_STEP_6, "TURN OFF THE LAMPS OF THE ROOM / PRESS D WHEN DONE",
+      prompt(State::SLEEP_STEP_6, "TURN OFF THE LAMPS OF THE ROOM / PRESS Y WHEN DONE",
              State::FINAL_PRAYER_WAIT, State::SLEEP_STEP_6);
       break;
     case State::FINAL_PRAYER_WAIT:
@@ -2924,6 +2916,7 @@ void enterState(State next) {
 // Timer callback and display renderers
 // -----------------------------------------------------------------------------
 void timerExpired() {
+  dismissOverlays();
   switch (state) {
     case State::RELAX_TIMER:
       transition(State::RELAX_ALARM);
@@ -2938,7 +2931,6 @@ void timerExpired() {
       break;
     case State::CALL_TIMER:
       startCountdown(State::CALL_BREAK, Config::SHORT_BREAK_MINUTES * 60UL, "CALL BREAK");
-      showMessage("CALL BREAK - YOU CAN KEEP TALKING / PRESS D IF ENDED");
       break;
     case State::CALL_BREAK:
       if (callEndedDuringBreak) {
@@ -3030,7 +3022,7 @@ void beginCurrentWorkPomodoro() {
 }
 
 void startLunch() {
-  prompt(State::LUNCH_ASK, "DO YOU WANT TO EAT LUNCH? PRESS D FOR YES, C FOR NO",
+  prompt(State::LUNCH_ASK, "DO YOU WANT TO EAT LUNCH? PRESS Y FOR YES, Z FOR NO",
          State::LUNCH_FOOD, State::PRAYER_PROMPT);
 }
 
@@ -3078,35 +3070,79 @@ void finalPrayerWait(bool saveCheckpoint) {
   showMessage("WAIT " + String(nextMinute - nowMinute) + "M FOR " + prayerName(nextIndex) + " / PRAY BEFORE SLEEP");
 }
 
-// -----------------------------------------------------------------------------
-// Button state transitions
-// -----------------------------------------------------------------------------
-void handleButton(Button button) {
-  if (button == Button::NONE) return;
-  bool isD = button == Button::D;
-
-  if (state == State::WAKE_ALARM) {
-    if (isD) {
-      stopAllAlarmOutputs();
-      saved.flags |= PF_DAY_STARTED;
-      saveProgress();
-      beginFlowA();
-    }
-    return;
+// Questions, waits and "press when you start" screens are simply shown again.
+bool needsNoConfirmation(State s) {
+  switch (s) {
+    case State::SLEEP_SCREEN: case State::START_PROMPT: case State::RESUME_PROMPT:
+    case State::RESUME_STEP: case State::WAKE_ALARM: case State::WAIT_FAJR:
+    case State::ORG_QUESTION: case State::ORG_START: case State::MASTER_ENTRY:
+    case State::MASTER_REVIEW_GOAL: case State::MASTER_REVIEW_HORIZONS:
+    case State::MASTER_REVIEW_HORIZON_CURRENT: case State::MASTER_MILESTONES:
+    case State::MASTER_REVIEW_MILESTONE_CURRENT: case State::MASTER_TASKS:
+    case State::WORK_PRECHECK: case State::WORK_START: case State::LUNCH_ASK:
+    case State::LUNCH_FOOD: case State::LUNCH_START_EAT: case State::FLOWB_HOME_OUTSIDE:
+    case State::FLOWB_GYM_CLOTHES: case State::WAIT_GATE: case State::CALL_ASK:
+    case State::CALL_AGAIN: case State::VENUE_START: case State::GYM_CONTINUE:
+    case State::EVENING_PRAY_QUESTION: case State::DINNER_ASK: case State::DINNER_FOOD:
+    case State::DINNER_START_EAT: case State::FINAL_PRAYER_WAIT: case State::DONE_SLEEP:
+      return true;
+    default: return false;
   }
+}
 
-  switch (state) {
-    case State::START_PROMPT:
-      if (isD) beginSelectedFlow();
-      break;
-    case State::RESUME_PROMPT:
-      if (isD) transition(State::RESUME_STEP);
-      else {
-        resetDailyState(saved.dateKey);
-        transition(State::START_PROMPT);
-      }
-      break;
-    case State::RESUME_STEP: {
+// Step names that fit one LCD row.
+const char *shortStepName(State s) {
+  switch (s) {
+    case State::SHOWER: return "Shower";
+    case State::GET_READY: return "Dress + wudu";
+    case State::FAJR_PRAYER: return "Fajr prayer";
+    case State::GYM_CLOTHES_RECHECK: return "Gym suit change";
+    case State::GO_NATURE: return "Go to grass";
+    case State::RELAX_TIMER: case State::RELAX_ALARM: return "Relaxation";
+    case State::RETURN_HOME_AFTER_RELAX: return "Return home";
+    case State::MASTER_MARK_HORIZON_DONE: return "Mark stage done";
+    case State::MASTER_WRITE_MILESTONES: return "Write key steps";
+    case State::MASTER_MARK_MILESTONE_DONE: return "Mark step done";
+    case State::MASTER_WRITE_TASKS: return "Write task list";
+    case State::MASTER_BUILD_0: return "Get pen + paper";
+    case State::MASTER_BUILD_1: return "Plan title";
+    case State::MASTER_BUILD_2: return "Write main goal";
+    case State::MASTER_BUILD_3: return "List time stages";
+    case State::MASTER_BUILD_4: return "Mark stage";
+    case State::MASTER_BUILD_5: return "Write key steps";
+    case State::MASTER_BUILD_6: return "Mark key step";
+    case State::MASTER_BUILD_7: return "Write task list";
+    case State::MASTER_SUCCESS: return "Plan is ready";
+    case State::MASTER_WALL_1: return "Wall paper 1";
+    case State::MASTER_WALL_2: return "Wall paper 2";
+    case State::MASTER_WALL_3: return "Wall paper 3";
+    case State::POMO_TIMER: case State::POMO_ALARM: return "Work session";
+    case State::POMO_BREAK: return "Work break";
+    case State::PRAYER_PROMPT: return "Prayer";
+    case State::LUNCH_COOK: return "Cook lunch";
+    case State::LUNCH_EAT: return "Eat lunch";
+    case State::FLOWB_CHANGE_GYM: return "Change for gym";
+    case State::PREP_BATH: return "Bathroom";
+    case State::PREP_CLOTHES: return "Get dressed";
+    case State::GO_PARK: return "Go to park";
+    case State::CALL_TIMER: case State::CALL_BREAK: case State::CALL_ALARM: return "Phone call";
+    case State::GYM_TIMER: case State::GYM_ALARM: return "Gym/read session";
+    case State::GYM_BREAK: return "Session break";
+    case State::RETURN_HOME_AFTER_GYM: return "Home + change";
+    case State::EVENING_HOME: return "Go home";
+    case State::DINNER_COOK: return "Cook dinner";
+    case State::DINNER_EAT: return "Eat dinner";
+    case State::SLEEP_STEP_1: return "Shut down PC";
+    case State::SLEEP_STEP_2: return "Water + teeth";
+    case State::SLEEP_STEP_3: return "Bathroom";
+    case State::SLEEP_STEP_4: return "Make bed";
+    case State::SLEEP_STEP_5: return "Plug in device";
+    case State::SLEEP_STEP_6: return "Lights off";
+    default: return "Last step";
+  }
+}
+
+void resumeInterrupted(bool isD) {
       State interrupted = static_cast<State>(saved.interruptedState);
       if (isD) {
         switch (interrupted) {
@@ -3128,6 +3164,12 @@ void handleButton(Button button) {
           default: break;
         }
       }
+      if (interrupted == State::WAKE_ALARM || interrupted == State::START_PROMPT ||
+          interrupted == State::SLEEP_SCREEN || interrupted == State::RESUME_PROMPT ||
+          interrupted == State::RESUME_STEP) {
+        beginSelectedFlow();
+        return;
+      }
       State target = isD ? static_cast<State>(saved.interruptedNextD) : interrupted;
       if (interrupted == State::CALL_BREAK) {
         callEndedDuringBreak = static_cast<State>(saved.interruptedNextD) == State::VENUE_START;
@@ -3146,11 +3188,22 @@ void handleButton(Button button) {
         else if (m >= Config::FLOW_C_START) beginFlowC();
         else if (m >= Config::FLOW_B_START && flagSet(PF_GYMLIB_COMPLETE)) startEvening();
         else if (m >= Config::FLOW_B_START && !isFlowBState(interrupted)) beginFlowB();
-        else if (interrupted == State::PRAYER_PROMPT && isD) startPrayerCheck(prayerReturnState);
-        else if (interrupted == State::RELAX_ALARM && isD) { speakerStop(); afterRelaxation(); }
-        else if (interrupted == State::POMO_ALARM && isD) { speakerStop(); startAppropriateWorkBreak(); }
-        else if (interrupted == State::GYM_ALARM && isD) { speakerStop(); startCountdown(State::GYM_BREAK, Config::SHORT_BREAK_MINUTES * 60UL, "POMO BREAK"); }
-        else if (interrupted == State::CALL_ALARM && isD) { speakerStop(); if (saved.callsDone >= Config::CALL_LIMIT) transition(State::VENUE_START); else transition(State::CALL_AGAIN); }
+        else if (interrupted == State::PRAYER_PROMPT && isD) afterPrayerDone();
+        else if (isD && (interrupted == State::RELAX_TIMER || interrupted == State::RELAX_ALARM)) { speakerStop(); afterRelaxation(); }
+        else if (isD && (interrupted == State::POMO_TIMER || interrupted == State::POMO_ALARM)) {
+          speakerStop();
+          if (workContext == WorkContext::ORGANIZE) afterOrganizePomodoro();
+          else afterNormalWorkPomodoro();
+          startAppropriateWorkBreak();
+        }
+        else if (isD && interrupted == State::POMO_BREAK) startPrayerCheck(afterPomodoroBreak);
+        else if (isD && (interrupted == State::GYM_TIMER || interrupted == State::GYM_ALARM)) { speakerStop(); startCountdown(State::GYM_BREAK, Config::SHORT_BREAK_MINUTES * 60UL, "POMO BREAK"); }
+        else if (isD && interrupted == State::GYM_BREAK) transition(State::GYM_CONTINUE);
+        else if (isD && interrupted == State::CALL_TIMER) transition(State::CALL_BREAK);
+        else if (isD && (interrupted == State::CALL_BREAK || interrupted == State::CALL_ALARM)) {
+          speakerStop();
+          transition(saved.callsDone >= Config::CALL_LIMIT ? State::VENUE_START : State::CALL_AGAIN);
+        }
         else if (interrupted == State::FLOWB_CHANGE_GYM && isD) { setLocation(Location::OUTSIDE); startGateWait(); }
         else if (interrupted == State::RETURN_HOME_AFTER_RELAX && isD) startPrayerCheck(State::ORG_QUESTION);
         else if (interrupted == State::LUNCH_EAT && isD) startPrayerCheck(prayerReturnState);
@@ -3161,14 +3214,62 @@ void handleButton(Button button) {
         else if (target == State::START_PROMPT || target == State::RESUME_STEP || target == State::SLEEP_SCREEN) beginFlowA();
         else transition(target);
       } else transition(State::START_PROMPT);
-      break;
+}
+
+// -----------------------------------------------------------------------------
+// Button state transitions
+// -----------------------------------------------------------------------------
+void handleButton(Button button) {
+  if (button == Button::NONE) return;
+  bool isD = button == Button::D;
+
+  if (state == State::WAKE_ALARM) {
+    if (isD) {
+      stopAllAlarmOutputs();
+      saved.flags |= PF_DAY_STARTED;
+      saveProgress();
+      beginFlowA();
     }
+    return;
+  }
+
+  switch (state) {
+    case State::START_PROMPT:
+      if (isD) {
+        tm local{};
+        if (!getLocalTimeSafe(local)) {
+          if (selectManualClock()) chooseStartScreen();
+          else showMessage("TIME NOT SET / CHECK SETUP");
+        } else beginSelectedFlow();
+      }
+      break;
+    case State::RESUME_PROMPT:
+      if (isD) {
+        if (needsNoConfirmation(static_cast<State>(saved.interruptedState))) resumeInterrupted(false);
+        else transition(State::RESUME_STEP);
+      }
+      else {
+        resetDailyState(saved.dateKey);
+        transition(State::START_PROMPT);
+      }
+      break;
+    case State::RESUME_STEP:
+      resumeInterrupted(isD);
+      break;
     case State::SHOWER:
       if (isD) { saved.flags |= PF_SHOWER_COMPLETE; saveProgress(); transition(State::GET_READY); }
       break;
     case State::GET_READY:
       if (isD) transition(State::WAIT_FAJR);
       break;
+    case State::WAIT_FAJR: {
+      PrayerDay day{};
+      tm local{};
+      if (isD && (!getLocalTimeSafe(local) || !prayerTimes.find(makeDateKey(local), day))) {
+        transition(State::FAJR_PRAYER);
+      }
+      break;
+    }
     case State::FAJR_PRAYER:
       if (isD) {
         saved.prayerDone |= 0x01;
@@ -3207,7 +3308,7 @@ void handleButton(Button button) {
       }
       break;
     case State::ORG_QUESTION:
-      if (isD) { setFlag(PF_ORGANIZE_COMPLETE); startMasterplan(); }
+      if (!isD) { setFlag(PF_ORGANIZE_COMPLETE); startMasterplan(); }
       else {
         if (!workCanFit(Config::POMODORO_MINUTES)) workOver();
         else { workContext = WorkContext::ORGANIZE; transition(State::ORG_START); }
@@ -3221,8 +3322,10 @@ void handleButton(Button button) {
       else transition(State::MASTER_BUILD_0);
       break;
     case State::MASTER_REVIEW_GOAL:
+      transition(isD ? State::MASTER_REVIEW_HORIZONS : State::MASTER_BUILD_0);
+      break;
     case State::MASTER_REVIEW_HORIZONS:
-      transition(isD ? static_cast<State>(saved.nextD) : State::MASTER_BUILD_0);
+      transition(isD ? State::MASTER_BUILD_0 : State::MASTER_REVIEW_HORIZON_CURRENT);
       break;
     case State::MASTER_REVIEW_HORIZON_CURRENT:
       transition(isD ? State::MASTER_MILESTONES : State::MASTER_MARK_HORIZON_DONE);
@@ -3332,6 +3435,11 @@ void handleButton(Button button) {
         callEndedDuringBreak = true;
         saved.nextD = static_cast<uint16_t>(State::VENUE_START);
         saveProgress();
+        if (timerMode == TimerMode::COUNTDOWN) {
+          const uint64_t elapsed = scaledElapsedMs(timerStartMs);
+          showRemaining("CALL BREAK", elapsed >= timerDurationMs ? 0
+                        : static_cast<uint32_t>((timerDurationMs - elapsed + 999) / 1000));
+        }
       } // Timer continues to the end of the 5-minute break.
       break;
     case State::CALL_ALARM:
@@ -3603,7 +3711,28 @@ void setLightSleepEnabled(bool enabled) {
   }
 }
 
+// Sleep at most 60 s, and never past the next scheduled event.
+uint32_t lightSleepSeconds() {
+  tm local{};
+  if (!getLocalTimeSafe(local)) return 60;
+  const int32_t now = static_cast<int32_t>(secondsSinceLocalMidnight(local));
+  int32_t best = 60;
+  auto consider = [&](int32_t at) { if (at > now && at - now < best) best = at - now; };
+  consider(86400);
+  PrayerDay day{};
+  if (prayerTimes.find(makeDateKey(local), day)) {
+    consider((static_cast<int32_t>(day.fajrMinute) - Config::START_BEFORE_FAJR) * 60);
+    consider(day.fajrMinute * 60);
+    consider(day.dhuhrMinute * 60);
+    consider(day.maghribMinute * 60);
+  }
+  if (state == State::WAIT_GATE) consider(now + static_cast<int32_t>(static_cast<time_t>(gateEpoch) - nowEpoch()));
+  return static_cast<uint32_t>(best < 1 ? 1 : best);
+}
+
 bool lightSleepSafeToEnter() {
+  if (amplifierShutdownAtMs != 0 || clockResyncActive || overlayActive()) return false;
+  if (lcdWakePatternIndex != 0 && millis() - unlockTapMs <= 5000) return false; // Mid-unlock.
   if (static_cast<int32_t>(millis() - lightSleepBlockedUntilMs) < 0) return false;
   if (!lightSleepEnabled || !lcdIdleOff || lcdBacklightMode != LcdBacklightMode::OFF ||
       lcdTimeoutPickerActive) return false;
@@ -3632,8 +3761,11 @@ void serviceLightSleep() {
     }
     return;
   }
+  esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(lightSleepSeconds()) * 1000000ULL);
   const esp_err_t result = esp_light_sleep_start();
-  lightSleepBlockedUntilMs = millis() + 250;
+  // After a touch, stay awake long enough for the unlock taps.
+  lightSleepBlockedUntilMs = millis() +
+      (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO ? 5000 : 250);
   if (result != ESP_OK) {
     lightSleepBlockedUntilMs = millis() + 5000;
     if (!lightSleepFailureReported) {
@@ -3657,7 +3789,7 @@ void printUartHelp() {
   Serial.println("wifi shutdown on|off         Save automatic post-startup Wi-Fi shutdown");
   Serial.println("light sleep                 Show persistent Light Sleep setting");
   Serial.println("light sleep on|off          Enable/disable persistent Light Sleep");
-  Serial.println("night guard [on|off]       Persistent 1% audio safeguard");
+  Serial.println("night guard [on|off]       Persistent 1% audio safeguard (default OFF)");
   Serial.println("pwm status                 Show speaker/LCD/backlight PWM state");
   Serial.println("button feedback on|off      Enable/disable RGB button feedback (default OFF)");
   Serial.println("button feedback combo on|off Enable/disable combo colors (default OFF)");
@@ -3678,8 +3810,8 @@ void printUartHelp() {
   Serial.println("backlight on|off             Direct GPIO backlight control");
   Serial.println("backlight mode direct|pwm   Select and save backlight mode");
   Serial.println("                               (hold Z+Y+Ctrl 3s to toggle no-sleep mode)");
-  Serial.println("night guard [on|off]         Persistently cap ALL audio output at 1% (default ON)");
-  Serial.println("night guard on|off           Persistently cap audio at 1% (default ON)");
+  Serial.println("night guard [on|off]         Persistently cap ALL audio output at 1% (default OFF)");
+  Serial.println("night guard on|off           Persistently cap audio at 1% (default OFF)");
   Serial.println("volume <0-100>               Set speaker/AUX signal amplitude");
   Serial.println("beep [hz] [ms] [volume]      Play one test tone; optional volume 0-100");
   Serial.println("dididi [count] [tone_ms] [short_pause_ms] [volume] [freq_hz] [long_every] [long_pause_ms]");
@@ -3736,7 +3868,7 @@ void printDebugStatus() {
       (debugDididiActive ? "DEBUG DIDIDI" : (isAlarmState() ? "ALARM" : "IDLE")));
   Serial.printf("Audio volume: %u%% requested, %u%% effective | Safeguard: %s\n",
                 speakerVolumePercent, effectiveAudioVolumePercent(),
-                audioSafeguardEnabled ? "ON (30% maximum)" : "OFF");
+                audioSafeguardEnabled ? "ON (1% maximum)" : "OFF");
   if (getLocalTimeSafe(local)) {
     Serial.printf("Weekday: %d (0=Sun) | NTP: %s | Debug clock: %s\n",
       local.tm_wday, wifiReady ? "connected" : "offline", debugClockEnabled ? "ON" : "OFF");
@@ -4171,12 +4303,6 @@ void processUartCommand(String command) {
       if (!parsePercentValue(lower.substring(7), percent)) {
         Serial.println("Usage: volume <0..100>");
       } else {
-        const long requested = percent;
-        if (audioSafeguardEnabled && percent > Config::AUDIO_SAFEGUARD_MAX_PERCENT) {
-          percent = Config::AUDIO_SAFEGUARD_MAX_PERCENT;
-          Serial.printf("[audio] Safeguard limited requested volume %ld%% to %ld%%.\n",
-                        requested, percent);
-        }
         speakerVolumePercent = static_cast<uint8_t>(percent);
         speakerApplyVolume();
         Serial.printf("[audio] AUX signal amplitude: %u%% requested, %u%% effective.\n",
@@ -4299,12 +4425,7 @@ void processUartCommand(String command) {
         Serial.println("Usage: beep [100..5000 Hz] [50..10000 ms] [0..100 volume]");
       } else {
         if (parsed >= 3) {
-          if (audioSafeguardEnabled && volume > Config::AUDIO_SAFEGUARD_MAX_PERCENT) {
-            Serial.printf("[audio] Safeguard limited requested test volume %d%% to %u%%.\n",
-                          volume, Config::AUDIO_SAFEGUARD_MAX_PERCENT);
-            volume = Config::AUDIO_SAFEGUARD_MAX_PERCENT;
-          }
-          speakerVolumePercent = static_cast<uint8_t>(volume);
+          speakerVolumeOverridePercent = static_cast<uint8_t>(volume);
         }
         speakerTone(static_cast<uint16_t>(frequency));
         debugToneActive = true;
@@ -4321,10 +4442,10 @@ void processUartCommand(String command) {
     } else if (duration < 50 || duration > 2000) {
       Serial.println("Usage: relay pulse [50..2000 ms]");
     } else {
-      wakeLight(true); // Both relay outputs are deliberately driven together.
+      wakeLight(true); // Light relay only; the other relay powers the amplifier.
       debugRelayPulseActive = true;
       debugRelayPulseStopMillis = millis() + static_cast<uint32_t>(duration);
-      Serial.printf("[relay] Both relays ON for %d ms.\n", duration);
+      Serial.printf("[relay] Light relay ON for %d ms.\n", duration);
     }
   } else if (lower == "verbose on") {
     uartScreenTrace = true;
@@ -4585,11 +4706,11 @@ void updateTimerAndClock() {
         startWindowCountdown = true;
         lastTimerDisplayMs = 0;
         transition(State::START_PROMPT);
-        showMessage("SLEEP TILL FAJR " + String((secondsToFajr + 59) / 60) + "m / PRESS D TO START YOUR DAY");
+        showMessage("SLEEP TILL FAJR " + String((secondsToFajr + 59) / 60) + "m / PRESS Y TO START YOUR DAY");
+        wakeScreen();
       }
-    } else if (millis() - lastTimerDisplayMs >= 30000) {
-      lastTimerDisplayMs = millis();
-      showMessage("NO PRAYER DATA / CHECK CSV FILE");
+    } else if (!flagSet(PF_SLEEP_COMPLETE)) {
+      transition(State::START_PROMPT);
     }
   }
 
@@ -4600,7 +4721,7 @@ void updateTimerAndClock() {
                               (static_cast<int32_t>(currentMinuteOfDay(local)) * 60 + local.tm_sec);
       if (secondsToFajr > 0 && millis() - lastTimerDisplayMs >= 10000) {
         lastTimerDisplayMs = millis();
-        showMessage("SLEEP TILL FAJR " + String((secondsToFajr + 59) / 60) + "m / PRESS D TO START YOUR DAY");
+        showMessage("SLEEP TILL FAJR " + String((secondsToFajr + 59) / 60) + "m / PRESS Y TO START YOUR DAY");
       }
     }
   }
@@ -4615,7 +4736,7 @@ void updateTimerAndClock() {
   if (state == State::WAIT_FAJR) {
     PrayerDay day{};
     if (prayerTimes.find(makeDateKey(local), day)) {
-      if (currentMinuteOfDay(local) >= day.fajrMinute) transition(State::FAJR_PRAYER);
+      if (currentMinuteOfDay(local) >= day.fajrMinute) { transition(State::FAJR_PRAYER); wakeScreen(); }
       else if (millis() - lastTimerDisplayMs >= 10000) {
         lastTimerDisplayMs = millis();
         showMessage("WAIT " + String(day.fajrMinute - currentMinuteOfDay(local)) + "M FOR FAJR AZAN");
@@ -4623,12 +4744,20 @@ void updateTimerAndClock() {
     }
   }
 
-  if (state == State::WAIT_GATE && nowEpoch() >= gateEpoch) transition(State::CALL_ASK);
+  if (state == State::WAIT_GATE) {
+    if (nowEpoch() >= gateEpoch) {
+      transition(State::CALL_ASK);
+      wakeScreen();
+    } else if (millis() - lastTimerDisplayMs >= 10000) {
+      lastTimerDisplayMs = millis();
+      showMessage("WAIT TILL 4:30PM / NOW: " + formatClock(currentMinuteOfDay(local)));
+    }
+  }
 
   if (state == State::FINAL_PRAYER_WAIT) {
     PrayerDay day{};
     if (prayerTimes.find(makeDateKey(local), day)) {
-      if (hasPendingArrivedPrayer()) startPrayerCheck(State::DONE_SLEEP);
+      if (hasPendingArrivedPrayer()) { startPrayerCheck(State::DONE_SLEEP); wakeScreen(); }
       else if (millis() - lastTimerDisplayMs >= 10000) finalPrayerWait(false);
     } else finishSleep();
   }
@@ -4636,6 +4765,7 @@ void updateTimerAndClock() {
   // Normal work waits for a button, but a newly arrived prayer is checked at the gap.
   if (state == State::WORK_START && locationState == Location::HOME && hasPendingArrivedPrayer()) {
     startPrayerCheck(State::WORK_START);
+    wakeScreen();
   }
 
   // Calendar day always resets at local midnight, regardless of current activity.
@@ -4651,7 +4781,7 @@ void updateTimerAndClock() {
 // -----------------------------------------------------------------------------
 void restoreSavedClock() {
   time_t savedEpoch = static_cast<time_t>(saved.lastSavedEpoch);
-  if (savedEpoch > 1767225600) {
+  if (savedEpoch > 1767225600 && time(nullptr) < savedEpoch) {
     timeval tv{};
     tv.tv_sec = savedEpoch;
     tv.tv_usec = 0;
@@ -4661,28 +4791,39 @@ void restoreSavedClock() {
   }
 }
 
+constexpr uint32_t BOOT_PROMPT_TIMEOUT_MS = 30000;
+
+// Bounded, so a stuck touch pad cannot freeze the boot.
+void waitForPinRelease(uint8_t pin) {
+  const uint32_t started = millis();
+  while (isButtonPressed(pin) && millis() - started < 5000) delay(5);
+}
+
 Button waitForBootRetryChoice(const char *topic, const char *lcdTitle) {
   setLcdRows(lcdTitle, "Y=Retry Z=Skip");
-  Serial.printf("\n[boot] %s failed. Press Y to retry or Z to skip.\n", topic);
-  for (;;) {
+  Serial.printf("\n[boot] %s failed. Press Y to retry press Z to skip.\n", topic);
+  const uint32_t promptStarted = millis();
+  while (millis() - promptStarted < BOOT_PROMPT_TIMEOUT_MS) {
     if (isButtonPressed(Config::BUTTON_C)) {
       delay(Config::BUTTON_DEBOUNCE_MS);
       if (isButtonPressed(Config::BUTTON_C)) {
-        while (isButtonPressed(Config::BUTTON_C)) delay(5);
-        Serial.println("[boot] C pressed: skip.");
+        waitForPinRelease(Config::BUTTON_C);
+        Serial.println("[boot] Z pressed: skip.");
         return Button::C;
       }
     }
     if (isButtonPressed(Config::BUTTON_D)) {
       delay(Config::BUTTON_DEBOUNCE_MS);
       if (isButtonPressed(Config::BUTTON_D)) {
-        while (isButtonPressed(Config::BUTTON_D)) delay(5);
-        Serial.println("[boot] D pressed: retry.");
+        waitForPinRelease(Config::BUTTON_D);
+        Serial.println("[boot] Y pressed: retry.");
         return Button::D;
       }
     }
     delay(5);
   }
+  Serial.println("[boot] No answer: skip.");
+  return Button::C;
 }
 
 bool selectManualClock() {
@@ -4690,38 +4831,38 @@ bool selectManualClock() {
   time_t current = time(nullptr);
   if (current > 1767225600) localtime_r(&current, &value);
   else { value.tm_year = 127; value.tm_mon = 0; value.tm_mday = 1; value.tm_hour = 14; value.tm_min = 0; }
-  uint8_t field = 0;
+  uint8_t field = 5; // Start on the confirm screen.
   bool editing = false;
   const uint8_t fieldCount = 6;
   auto draw = [&]() {
-    char row1[17];
-    snprintf(row1, sizeof(row1), "%04u-%02u-%02u",
-             static_cast<unsigned>(value.tm_year + 1900),
-             static_cast<unsigned>(value.tm_mon + 1),
-             static_cast<unsigned>(value.tm_mday));
-    char row2[17];
-    snprintf(row2, sizeof(row2), "%02d:%02d%s", value.tm_hour, value.tm_min,
-             field == 5 ? " DONE" : "");
-    String marker = field == 0 ? "^" : field == 1 ? " ^" : field == 2 ? "  ^" :
-                    field == 3 ? "       ^" : field == 4 ? "    ^" : "       ^";
-    setLcdRows(row1, row2 + String(" ") + marker);
-    Serial.printf("[clock] Manual %04d-%02d-%02d %02d:%02d field=%u %s\n",
-                  value.tm_year + 1900, value.tm_mon + 1, value.tm_mday,
-                  value.tm_hour, value.tm_min, field, editing ? "editing" : "selected");
+    static const char *names[] = {"Year", "Month", "Day", "Hour", "Minute"};
+    char row1[64];
+    snprintf(row1, sizeof(row1), "%04d-%02d-%02d %02d:%02d", value.tm_year + 1900,
+             value.tm_mon + 1, value.tm_mday, value.tm_hour, value.tm_min);
+    String row2 = "Clock OK? Y=Yes";
+    if (field < 5) row2 = String(names[field]) + (editing ? " Z=+1" : " Y=edit");
+    setLcdRows(row1, row2);
+    Serial.printf("[clock] Manual %s field=%u %s\n", row1, field, editing ? "editing" : "selected");
   };
+  uint32_t lastInputMs = millis();
   draw();
   for (;;) {
+    if (diagnosticPressedMask() != 0) lastInputMs = millis();
+    else if (millis() - lastInputMs >= 60000) {
+      Serial.println("[clock] No answer; continuing with an unconfirmed clock.");
+      return false;
+    }
     if (isButtonPressed(Config::BUTTON_CTRL)) {
       delay(Config::BUTTON_DEBOUNCE_MS);
       if (isButtonPressed(Config::BUTTON_CTRL)) {
-        while (isButtonPressed(Config::BUTTON_CTRL)) delay(5);
+        waitForPinRelease(Config::BUTTON_CTRL);
         if (!editing) field = static_cast<uint8_t>((field + 1) % fieldCount);
         draw();
       }
     } else if (isButtonPressed(Config::BUTTON_Z)) {
       delay(Config::BUTTON_DEBOUNCE_MS);
       if (isButtonPressed(Config::BUTTON_Z)) {
-        while (isButtonPressed(Config::BUTTON_Z)) delay(5);
+        waitForPinRelease(Config::BUTTON_Z);
         if (editing) {
           if (field == 0) value.tm_year = 126 + ((value.tm_year - 126 + 1) % 25);
           else if (field == 1) value.tm_mon = (value.tm_mon + 1) % 12;
@@ -4734,13 +4875,19 @@ bool selectManualClock() {
     } else if (isButtonPressed(Config::BUTTON_Y)) {
       delay(Config::BUTTON_DEBOUNCE_MS);
       if (isButtonPressed(Config::BUTTON_Y)) {
-        while (isButtonPressed(Config::BUTTON_Y)) delay(5);
+        waitForPinRelease(Config::BUTTON_Y);
         if (field == fieldCount - 1 && !editing) {
+          static const uint8_t lengths[] = {31,28,31,30,31,30,31,31,30,31,30,31};
+          const int year = value.tm_year + 1900;
+          int last = lengths[value.tm_mon];
+          if (value.tm_mon == 1 && year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)) last = 29;
+          if (value.tm_mday > last) value.tm_mday = last;
           value.tm_sec = 0; value.tm_isdst = -1;
           time_t epoch = mktime(&value);
           if (epoch > 0) {
             timeval tv{}; tv.tv_sec = epoch; settimeofday(&tv, nullptr);
             clockReady = true;
+            clockVerified = true;
             Serial.println("[clock] Manual time saved.");
             return true;
           }
@@ -4845,6 +4992,67 @@ bool synchronizeNtpWithFallback() {
   }
 }
 
+void chooseStartScreen() {
+  tm local{};
+  if (!getLocalTimeSafe(local)) {
+    transition(State::START_PROMPT);
+    showMessage("TIME NOT SET / CHECK SETUP");
+    return;
+  }
+  clockReady = true;
+  const int32_t today = makeDateKey(local);
+  if (saved.dateKey != static_cast<uint32_t>(today)) resetDailyState(today);
+
+  PrayerDay day{};
+  const bool hasPrayer = prayerTimes.find(today, day);
+  const uint16_t nowMinute = currentMinuteOfDay(local);
+  bootedBeforeFajr = hasPrayer && nowMinute < day.fajrMinute;
+  if (flagSet(PF_SLEEP_COMPLETE)) transition(State::SLEEP_SCREEN);
+  else if (hasAnyProgress()) transition(State::RESUME_PROMPT);
+  else if (hasPrayer && nowMinute + Config::START_BEFORE_FAJR < day.fajrMinute) transition(State::SLEEP_SCREEN);
+  else transition(State::START_PROMPT);
+}
+
+// If the clock was never confirmed, keep trying NTP quietly every 5 minutes.
+void serviceClockResync() {
+  static bool ntpStarted = false;
+  static uint32_t startedMs = 0;
+  static uint32_t lastTryMs = 0;
+  static bool hadClock = false;
+  if (debugSessionActive || strlen(WIFI_SSID) == 0 || (clockVerified && !clockResyncActive)) return;
+  const uint32_t now = millis();
+  if (!clockResyncActive) {
+    if (now - lastTryMs < 300000UL) return;
+    clockResyncActive = true;
+    tm before{};
+    hadClock = getLocalTimeSafe(before);
+    ntpStarted = false;
+    startedMs = now;
+    WiFi.mode(WIFI_STA);
+    WiFi.setHostname(Config::WIFI_HOSTNAME);
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    return;
+  }
+  if (!ntpStarted && WiFi.status() == WL_CONNECTED) {
+    sntp_set_sync_status(SNTP_SYNC_STATUS_RESET);
+    configTzTime(Config::POSIX_TIMEZONE, Config::NTP_WORLD_1, Config::NTP_ASIA_1, Config::NTP_WORLD_ALT_3);
+    ntpStarted = true;
+  }
+  const bool synced = ntpStarted && sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED;
+  if (!synced && now - startedMs < 30000UL) return;
+  clockResyncActive = false;
+  lastTryMs = now;
+  if (wifiAutoShutdown) wifiPowerOff();
+  if (!synced) return;
+  clockVerified = true;
+  Serial.println("[clock] Background NTP sync succeeded.");
+  tm local{};
+  if (getLocalTimeSafe(local) && (!hadClock || saved.dateKey != static_cast<uint32_t>(makeDateKey(local)))) {
+    chooseStartScreen();
+    wakeScreen();
+  }
+}
+
 void initializeClockAndNetwork() {
   setenv("TZ", Config::POSIX_TIMEZONE, 1);
   tzset();
@@ -4852,32 +5060,28 @@ void initializeClockAndNetwork() {
 
   if (strlen(WIFI_SSID) == 0) {
     Serial.println("[wifi] No credentials configured; network setup skipped.");
-    tm local{};
-    if (!getLocalTimeSafe(local)) selectManualClock();
+    selectManualClock();
     return;
   }
 
   if (!connectWifiWithUserRetry()) {
     Serial.println("[wifi] Skipped by user; retaining saved time if available.");
-    tm local{};
-    if (!getLocalTimeSafe(local)) selectManualClock();
+    selectManualClock();
     return;
   }
 
   while (wifiReady) {
-    if (synchronizeNtpWithFallback()) return;
+    if (synchronizeNtpWithFallback()) { clockVerified = true; return; }
     if (WiFi.status() == WL_CONNECTED) {
       Serial.println("[clock] NTP skipped by user; retaining saved time if present.");
-      tm local{};
-      if (!getLocalTimeSafe(local)) selectManualClock();
+      selectManualClock();
       return;
     }
     Serial.println("[wifi] Link lost during NTP setup; reconnecting.");
     wifiReady = connectWifiWithUserRetry();
   }
   Serial.println("[clock] Network setup skipped; retaining saved time if available.");
-  tm local{};
-  if (!getLocalTimeSafe(local)) selectManualClock();
+  selectManualClock();
 }
 
 void setupHardware() {
@@ -5007,7 +5211,8 @@ DiagnosticKey waitForDiagnosticKey(uint32_t timeoutMs) {
 
 void waitForDiagnosticButtonsReleased() {
   bool warningShown = false;
-  while (diagnosticPressedMask() != 0) {
+  const uint32_t started = millis();
+  while (diagnosticPressedMask() != 0 && millis() - started < 10000) {
     if (!warningShown) {
       setLcdRows("RELEASE BUTTONS", "THEN CONTINUE");
     Serial.println("[test] A button is held. Release Y, Z and Ctrl before continuing.");
@@ -5103,7 +5308,8 @@ void runStartupSystemTest() {
 
   DiagnosticKey choice = DiagnosticKey::NONE;
   while (choice != DiagnosticKey::D && choice != DiagnosticKey::C) {
-    choice = waitForDiagnosticKey(0);
+    choice = waitForDiagnosticKey(10000);
+    if (choice == DiagnosticKey::NONE) choice = DiagnosticKey::C; // Unattended boot: skip.
     if (choice == DiagnosticKey::E) {
       setLcdRows("USE Y OR Z", "Y=RUN Z=SKIP");
     }
@@ -5178,19 +5384,20 @@ void runStartupSystemTest() {
   // 6. Relay test is separately confirmed because it energizes connected loads.
   waitForDiagnosticButtonsReleased();
   setLcdRows("RELAY TEST?", "Y=RUN CTRL=SKIP");
-  Serial.println("[test] Relay test will energize left/right relay outputs separately and together.");
+  Serial.println("[test] Relay test will energize the amplifier and light relays separately and together.");
   choice = DiagnosticKey::NONE;
   while (choice != DiagnosticKey::D &&
          choice != DiagnosticKey::C &&
          choice != DiagnosticKey::E) {
-    choice = waitForDiagnosticKey(0);
+    choice = waitForDiagnosticKey(BOOT_PROMPT_TIMEOUT_MS);
+    if (choice == DiagnosticKey::NONE) choice = DiagnosticKey::E;
   }
 
   if (choice == DiagnosticKey::D) {
     setWakeRelay(Config::RELAY_LEFT, false);
     setWakeRelay(Config::RELAY_RIGHT, false);
 
-    setLcdRows("LEFT RELAY", "3 FLASHES");
+    setLcdRows("AMP RELAY", "3 FLASHES");
     for (uint8_t i = 0; i < 3; ++i) {
       setWakeRelay(Config::RELAY_LEFT, true);
       delay(250);
@@ -5200,7 +5407,7 @@ void runStartupSystemTest() {
 
     delay(500);
 
-    setLcdRows("RIGHT RELAY", "3 FLASHES");
+    setLcdRows("LIGHT RELAY", "3 FLASHES");
     for (uint8_t i = 0; i < 3; ++i) {
       setWakeRelay(Config::RELAY_RIGHT, true);
       delay(250);
@@ -5283,7 +5490,7 @@ void setup() {
   setupHardware();
   if (lcdBacklightPwmMode) setLcdBacklightMode(LcdBacklightMode::PWM);
   audioSafeguardEnabled = preferencesReady
-      ? preferences.getBool("audio_guard", Config::AUDIO_SAFEGUARD_DEFAULT)
+      ? preferences.getBool("audio_guard_v2", Config::AUDIO_SAFEGUARD_DEFAULT)
       : Config::AUDIO_SAFEGUARD_DEFAULT;
   Serial.printf("[audio] Startup night guard: %s (maximum %u%%).\n",
                 audioSafeguardEnabled ? "ON" : "OFF",
@@ -5292,39 +5499,22 @@ void setup() {
   // Ask immediately after hardware initialization, before potentially slow Wi-Fi/NTP retries.
   runStartupSystemTest();
 
-  bool loaded = loadProgress();
-  if (loaded) restoreSavedClock();
+  const bool loaded = loadProgress();
+  if (loaded) {
+    restoreSavedClock();
+    // Remember the interrupted step first; a second power cut must not replace it.
+    if (saved.state != static_cast<uint16_t>(State::RESUME_PROMPT) &&
+        saved.state != static_cast<uint16_t>(State::RESUME_STEP) &&
+        // "Start" with progress only happens after a boot without any clock.
+        !(saved.state == static_cast<uint16_t>(State::START_PROMPT) && hasAnyProgress())) {
+      saved.interruptedState = saved.state;
+      saved.interruptedNextD = saved.nextD;
+    }
+  }
   setupFilesystem();
   initializeClockAndNetwork();
 
-  tm local{};
-  if (getLocalTimeSafe(local)) {
-    clockReady = true;
-    int32_t today = makeDateKey(local);
-    if (!loaded || saved.dateKey != static_cast<uint32_t>(today)) resetDailyState(today);
-  }
-
-  PrayerDay todayPrayer{};
-  bool todayHasPrayer = getTodayPrayerDay(todayPrayer);
-  tm nowLocal{};
-  if (getLocalTimeSafe(nowLocal) && todayHasPrayer) {
-    uint16_t nowMinute = currentMinuteOfDay(nowLocal);
-    bootedBeforeFajr = nowMinute < todayPrayer.fajrMinute;
-    if (hasAnyProgress()) {
-      recoveryState = static_cast<State>(saved.state);
-      recoveryNextD = static_cast<State>(saved.nextD);
-      saved.interruptedState = static_cast<uint16_t>(recoveryState);
-      saved.interruptedNextD = static_cast<uint16_t>(recoveryNextD);
-      transition(State::RESUME_PROMPT);
-    } else if (nowMinute + Config::START_BEFORE_FAJR < todayPrayer.fajrMinute) {
-      transition(State::SLEEP_SCREEN);
-    } else {
-      transition(State::START_PROMPT);
-    }
-  } else {
-    transition(State::START_PROMPT);
-    showMessage("TIME OR PRAYER CSV / NOT AVAILABLE - CHECK SETUP");
-  }
+  chooseStartScreen();
 
   // Boot-time screen timeout picker uses the value loaded before diagnostics.
   enableLcdTimeoutPicker();
@@ -5332,8 +5522,8 @@ void setup() {
   Serial.println("\nDaily Plan Assistant V4 firmware initialized.");
   Serial.printf("Touch buttons: Y=GPIO %u, Z=GPIO %u, Ctrl=GPIO %u (Ctrl+Z undo, Ctrl+Y redo, 5s torch)\n",
                 Config::BUTTON_Y, Config::BUTTON_Z, Config::BUTTON_CTRL);
-  Serial.printf("Wake relays: GPIO %u + GPIO %u (active LOW, parallel control)\n",
-                Config::RELAY_LEFT, Config::RELAY_RIGHT);
+  Serial.printf("Relays (active LOW): amplifier GPIO %u, light GPIO %u\n",
+                Config::RELAY_AMP, Config::RELAY_LIGHT);
   Serial.printf("Audio tone output: GPIO %u\n", Config::SPEAKER);
   Serial.printf("Prayer dates loaded: %u\n", static_cast<unsigned>(prayerTimes.size()));
   // Apply the saved Wi-Fi policy after clock/network initialization.
@@ -5364,9 +5554,11 @@ void loop() {
   else if (state == State::RELAX_ALARM || state == State::POMO_ALARM ||
            state == State::CALL_ALARM || state == State::GYM_ALARM) runAlarmPattern();
   updateTimer();
+  serviceClockResync();
   updateTimerAndClock();
   updateFlashlight();
   serviceBacklightIdle();
+  serviceMenuTimeout();
   serviceLcdNotice();
   refreshDisplayIfNeeded();
   serviceLightSleep();

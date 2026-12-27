@@ -25,7 +25,7 @@ Firmware for the V4 Daily Plan Assistant on an ESP32-S3-WROOM-1-N16R8 board.
 | Amplifier relay | 2 | Active LOW; enabled before audio and held for 2 seconds after the last tone |
 | Wake light relay | 42 | Active LOW |
 
-During normal operation, Y is yes/done/main and Z is no/alternate/back. Ctrl+Z requests undo and Ctrl+Y requests redo; holding Ctrl alone for 5 seconds toggles both relay outputs as a torch (blocked whenever Y or Z is also touched). Holding Y+Z+Ctrl for 3 seconds toggles no-sleep mode. If a future menu needs tab navigation, Ctrl alone acts as Tab, Y as OK/yes, and Z as Back. The persistent night guard is enabled by default and limits effective audio output to 1%.
+During normal operation, Y is yes/done/main and Z is no/alternate/back. Ctrl+Z requests undo and Ctrl+Y requests redo; holding Ctrl alone for 5 seconds toggles the light relay as a torch (blocked whenever Y or Z is also touched). Holding Y+Z+Ctrl for 3 seconds toggles no-sleep mode. If a future menu needs tab navigation, Ctrl alone acts as Tab, Y as OK/yes, and Z as Back. The persistent night guard (a development aid) is disabled by default; when enabled it limits audio to 1%.
 
 ### Amplifier startup-noise prevention
 
@@ -40,7 +40,7 @@ The LCD no longer horizontally scrolls long prompts. Each row is fitted to 16 co
 ## Screen lock, peek, no-sleep and timeout (V4 update)
 
 - **Idle lock**: after the selected screen timeout with no key press, the backlight turns off and the screen locks. Any accepted key press (including undo/redo and plain Y/Z presses) restarts the timeout countdown.
-- **Wake pattern**: the lock releases only after the exact `Ctrl, Z, Y, Ctrl, Z, Y` sequence.
+- **Wake pattern**: the lock releases after `Ctrl, Z, Y`, with at most 5 seconds between taps.
 - **Peek**: disabled. While locked, buttons do not turn the backlight on until the full wake pattern is completed.
 - **No-sleep mode**: holding Y + Z + Ctrl together for at least 3 seconds toggles no-sleep mode, in which the backlight never auto-dims and a locked screen is re-lit immediately. The same 3-second chord toggles it off. Each toggle prints a UART message and shows a 4-second LCD notice (`NO-SLEEP ON` / `NO-SLEEP OFF`) that restores the previous screen afterwards. The three-button hold is fully suppressed: its releases never trigger undo/redo, single presses, the wake pattern, or the torch, and the torch can never fire while any other pad is touched, no matter how long the chord is held.
 - **Boot timeout picker**: at every boot, after the hardware diagnostic, the screen prompts `SCREEN TIMEOUT` with the current value. Ctrl tabs through 5, 15, 30, 45, 60, 120 seconds, Y selects and saves the value to NVS (`lcd_idle_s`), and Z keeps the saved value and exits. While the picker is open the backlight stays on and the picker owns the buttons.
@@ -49,11 +49,15 @@ The LCD no longer horizontally scrolls long prompts. Each row is fitted to 16 co
 
 - Genuine ESP32-S3 Light Sleep is enabled by default and persisted in NVS as `light_sleep`.
 - Light Sleep begins only after the LCD idle lock has turned the active-low backlight off. LCD text remains retained; no LCD contrast or backlight PWM peripheral is initialized.
-- Y, Z, or Ctrl wakes the chip immediately. UART/USB wake handles console traffic without a periodic timer tick.
+- Y, Z, or Ctrl wakes the chip. A timer also wakes it at least every 60 seconds and exactly at prayer times, Fajr-30, 16:30 and midnight. The UART console does not wake it.
 - Light Sleep is suppressed during alarms, active timers, the startup timeout picker, debug audio/relay tests, flashlight operation, no-sleep mode, or while a button is touched.
 - The saved timeout controls startup-picker illumination too. With factory defaults, the picker backlight turns off after 15 seconds of inactivity; if the user selects another timeout, that value is persisted and used on future boots. Any button wakes the picker again.
 - UART commands: `light sleep` reports the setting, `light sleep on` enables and saves it, and `light sleep off` disables and saves it. The setting survives reboot and defaults to enabled when no NVS value exists.
-- The 500 ms periodic wake was removed to avoid amplifier ticking. UART/USB wake and button wake are event-driven.
+- After a button wake it stays awake for 5 seconds.
+
+### Boot without anyone present, and the clock
+
+Every boot question times out, so alarms keep working after a night-time power cut. Without NTP the saved time is only an estimate: confirm or edit it on the clock screen. If nobody confirms it, the device retries NTP every 5 minutes.
 
 ### RGB button feedback and LCD power
 
@@ -150,7 +154,7 @@ The comprehensive diagnostic checks:
 3. LCD contrast PWM at 15%, 30%, 45%, 60%, 75%, 90%, and 100%, then restores the configured 60%.
 4. Backlight direct ON/OFF and PWM levels of 15%, 40%, 70%, and 100%, then restores direct ON.
 5. The configured DIDIDI audio pattern at the configured frequency and guarded volume.
-6. Left relay (three 250 ms flashes), a 500 ms gap, right relay (three 250 ms flashes), then both relays together (two flashes). The relay phase has its own confirmation prompt because it energizes connected loads.
+6. Left relay (three 250 ms flashes), a 500 ms gap, right relay (three 250 ms flashes), then both relays together (two flashes); these are the amplifier and light relays. The relay phase has its own confirmation prompt because it energizes connected loads.
 
 For visual and audible checks, touch Y to mark the result good, Z to mark it failed, or Ctrl (GPIO 14) to skip that manual confirmation. A lack of confirmation is recorded as a failure. The final LCD/UART summary reports passed, failed, and skipped checks. The diagnostic restores normal contrast, backlight, speaker, and relay states before handing control to the daily planner.
 
@@ -171,8 +175,8 @@ Other available commands:
 | `stop` | Stop a running debug audio test |
 | `freq` / `duty` / `pwm` / `on` / `off` | Legacy contrast PWM commands retained but inactive; contrast is external |
 | `ts 0.5 1000` | Legacy speaker-test syntax at the current volume |
-| `relay pulse 300` | Pulse both relays together for 300 ms |
-| `tr 300` | Legacy relay-test alias; both relay outputs pulse together |
+| `relay pulse 300` | Pulse the light relay for 300 ms |
+| `tr 300` | Legacy relay-test alias; pulses the light relay |
 
 Safety notes:
 
@@ -184,7 +188,7 @@ Safety notes:
 
 ## Audio notes
 
-GPIO 1 provides a PWM tone output to the amplifier AUX/line input. The default firmware amplitude is 20%; use `volume 0..100` to change it. `beep <hz> <ms>` tests a single tone and `dididi <ms>` repeats four short beeps followed by a short pause. The volume control attenuates the signal entering the amplifier; it cannot guarantee that the downstream speaker stays below its wattage rating because amplifier gain, supply voltage and speaker impedance still determine output power. Start at a low setting. The final wake-up stage currently uses a generated melody; it does not play a recorded audio file because no file player or audio decoder was supplied.
+GPIO 1 provides a PWM tone output to the amplifier AUX/line input. The default firmware amplitude is 30%; use `volume 0..100` to change it. `beep <hz> <ms>` tests a single tone and `dididi <ms>` repeats four short beeps followed by a short pause. The volume control attenuates the signal entering the amplifier; it cannot guarantee that the downstream speaker stays below its wattage rating because amplifier gain, supply voltage and speaker impedance still determine output power. Start at a low setting. The final wake-up stage currently uses a generated melody; it does not play a recorded audio file because no file player or audio decoder was supplied.
 
 ## First-use checklist
 
@@ -192,7 +196,7 @@ GPIO 1 provides a PWM tone output to the amplifier AUX/line input. The default f
 2. Run the boot hardware diagnostic and touch Y (GPIO 12), Z (GPIO 13), and Ctrl (GPIO 14) when prompted.
 3. Use `status` and `prayers` to inspect clock and CSV data.
 4. Use `beep 1000 250` to verify the amplifier path.
-5. Keep real relay loads disconnected during initial diagnostics. Use `relay pulse 300` to confirm both relays activate together.
+5. Keep real relay loads disconnected during initial diagnostics. Use `relay pulse 300` to confirm the light relay works.
 6. Use virtual clock tests before trusting the daily schedule unattended.
 
 The firmware asks at boot whether to run the hardware diagnostic. Audio plays only after the user selects Run. Relay outputs have an additional separate confirmation before they are energized.
@@ -205,7 +209,7 @@ The firmware builds with the PlatformIO ESP32-S3 toolchain and has been flashed 
 
 ## LCD text layout
 
-The physical display is a fixed 16-column by 2-row HD44780. Character size cannot be enlarged through software on this module, so routine prompts are converted to short two-row labels rather than horizontally scrolled. Each row is constrained to 16 characters. The full original wording remains available through `screen` or `verbose on` in UART. Meal stopwatches show elapsed/recommended time (for example `12m/25m`), countdowns show `MM:SS LEFT`, and call breaks show both the remaining time and the Y-to-end action. When the backlight is dark, all buttons are consumed by the lock screen until the exact `Ctrl, Z, Y, Ctrl, Z, Y` sequence is entered; other locked presses only flash a 20% dim peek for 5 seconds (see "Screen lock, peek, no-sleep and timeout").
+The physical display is a fixed 16-column by 2-row HD44780. Character size cannot be enlarged through software on this module, so routine prompts are converted to short two-row labels rather than horizontally scrolled. Each row is constrained to 16 characters. The full original wording remains available through `screen` or `verbose on` in UART. Meal stopwatches show elapsed/recommended time (for example `12m/25m`), countdowns show whole minutes left, and call breaks show both the remaining time and the Y-to-end action. When the backlight is dark, all buttons are consumed by the lock screen until `Ctrl, Z, Y` is entered (see "Screen lock, peek, no-sleep and timeout").
 
 ## Safe simulation session
 

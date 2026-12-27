@@ -49,7 +49,7 @@ constexpr uint8_t BUTTON_RGB_DEFAULT_Z_R = 0;
 constexpr uint8_t BUTTON_RGB_DEFAULT_Z_G = 32;
 constexpr uint8_t BUTTON_RGB_DEFAULT_Z_B = 32;
 
-// Both relays are active LOW and are driven together as redundant wake-light outputs.
+// Both relays are active LOW. One powers the amplifier, the other the wake light / flashlight.
 constexpr uint8_t RELAY_AMP = 2;   // Active LOW amplifier power relay.
 constexpr uint8_t RELAY_LIGHT = 42; // Active LOW wake-light relay.
 constexpr uint8_t RELAY_LEFT = RELAY_AMP; // Compatibility alias.
@@ -59,7 +59,7 @@ constexpr uint8_t RELAY_RIGHT = RELAY_LIGHT; // Compatibility alias.
 constexpr uint8_t SPEAKER = 1;
 constexpr uint8_t SPEAKER_PWM_BITS = 10;
 constexpr uint8_t SPEAKER_VOLUME_PERCENT = 30; // Default AUX input amplitude; adjustable from UART.
-constexpr bool AUDIO_SAFEGUARD_DEFAULT = true; // Enabled by default and persisted in Preferences.
+constexpr bool AUDIO_SAFEGUARD_DEFAULT = false; // Development night guard; off by default, persisted in Preferences.
 constexpr uint8_t AUDIO_SAFEGUARD_MAX_PERCENT = 1;
 constexpr uint16_t DIDIDI_FREQUENCY_HZ = 1600;
 constexpr uint16_t DIDIDI_REPEAT_COUNT = 12;
