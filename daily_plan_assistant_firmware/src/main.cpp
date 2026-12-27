@@ -470,7 +470,7 @@ size_t lcdTimeoutIndex = 1;
 bool lcdTimeoutPickerActive = false;
 bool lcdTimeoutPickerRendering = false;
 bool buttonFeedbackEnabled = true;
-bool buttonFeedbackStateValid = false;
+bool buttonFeedbackComboEnabled = false;
 uint8_t savedLcdPowerPercent = Config::LCD_BACKLIGHT_DEFAULT_PERCENT;
 void beginLcdPeek();
 void endLcdPeek();
@@ -785,6 +785,12 @@ void serviceBacklightIdle() {
       setLcdBacklightMode(LcdBacklightMode::OFF);
       lcdPeekActive = false;
     }
+    if (!lcdTimeoutPickerActive && lightSleepEnabled && !noSleepMode &&
+        !isAlarmState() && timerMode == TimerMode::NONE &&
+        !debugToneActive && !debugDididiActive && !debugRelayPulseActive && !flashlightActive &&
+        !buttonC.stablePressed && !buttonD.stablePressed && !buttonE.stablePressed) {
+      serviceLightSleep();
+    }
     return;
   }
   if (lcdTimeoutPickerActive) {
@@ -861,6 +867,8 @@ void commitLcdTimeout() {
 }
 
 String normalizeButtonLabels(String text) {
+  text.replace("D=", "Y=");
+  text.replace("C=", "Z=");
   text.replace("PRESS D", "PRESS Y");
   text.replace("PRESS C", "PRESS Z");
   text.replace("D =", "Y =");
@@ -869,16 +877,13 @@ String normalizeButtonLabels(String text) {
   text.replace(" C/", " Z/");
   text.replace(" D=", " Y=");
   text.replace(" C=", " Z=");
-  text.replace("D=", "Y=");
-  text.replace("C=", "Z=");
   text.replace(" D ", " Y ");
   text.replace(" C ", " Z ");
   text.replace("D when", "Y when");
   text.replace("C when", "Z when");
-  // Ctrl is displayed as C in compact diagnostic choices; do not let the
-  // legacy C-to-Z conversion turn `Z/C=SKIP` into the misleading `Z/Z=SKIP`.
-  text.replace("Z/Z=SKIP", "Z/C=SKIP");
-  text.replace("Z=FAIL Z=SKIP", "Z=FAIL C=SKIP");
+  text.replace("Z/C=SKIP", "Z/CTRL=SKIP");
+  text.replace("C=SKIP", "CTRL=SKIP");
+  text.replace("Z=FAIL Z=SKIP", "Z=FAIL CTRL=SKIP");
   return text;
 }
 
@@ -1664,17 +1669,10 @@ bool cdChordRedoFired = false;
 uint32_t cdChordStartMs = 0;
 
 void beginLcdPeek() {
-  // Locked-screen feedback: briefly light the backlight at the dim peek level.
+  // PWM dim peek is disabled. Locked-screen presses leave the backlight off.
   if (!lcdIdleOff) return;
-  if (!lcdBacklightPeekChangedPercent) {
-    lcdBacklightPercentBeforePeek = lcdBacklightPercent;
-    lcdBacklightPeekChangedPercent = true;
-  }
-  lcdBacklightPercent = Config::LCD_PEEK_BACKLIGHT_PERCENT;
-  if (setLcdBacklightMode(LcdBacklightMode::PWM)) {
-    lcdPeekActive = true;
-    lcdPeekStartMs = millis();
-  }
+  setLcdBacklightMode(LcdBacklightMode::OFF);
+  lcdPeekActive = false;
 }
 
 void endLcdPeek() {
@@ -1693,7 +1691,8 @@ void updateButtonFeedback() {
   if (buttonD.stablePressed) {
     rgbLedWrite(Config::BUTTON_RGB_LED_PIN, 0, Config::BUTTON_RGB_BRIGHTNESS, 0);
   } else if (buttonC.stablePressed) {
-    rgbLedWrite(Config::BUTTON_RGB_LED_PIN, Config::BUTTON_RGB_BRIGHTNESS, 0, 0);
+    rgbLedWrite(Config::BUTTON_RGB_LED_PIN, Config::BUTTON_RGB_DEFAULT_Z_R,
+                Config::BUTTON_RGB_DEFAULT_Z_G, Config::BUTTON_RGB_DEFAULT_Z_B);
   } else if (buttonE.stablePressed) {
     rgbLedWrite(Config::BUTTON_RGB_LED_PIN, 0, Config::BUTTON_RGB_BRIGHTNESS,
                 Config::BUTTON_RGB_BRIGHTNESS);
@@ -3571,7 +3570,8 @@ void setLightSleepEnabled(bool enabled) {
 }
 
 bool lightSleepSafeToEnter() {
-  if (!lightSleepEnabled || !lcdIdleOff || lcdTimeoutPickerActive) return false;
+  if (!lightSleepEnabled || !lcdIdleOff || lcdBacklightMode != LcdBacklightMode::OFF ||
+      lcdTimeoutPickerActive) return false;
   if (noSleepMode || isAlarmState() || wakeAlarmActive || debugToneActive || debugDididiActive ||
       debugRelayPulseActive || flashlightActive || timerMode != TimerMode::NONE) return false;
   if (buttonC.stablePressed || buttonD.stablePressed || buttonE.stablePressed ||
@@ -3582,6 +3582,7 @@ bool lightSleepSafeToEnter() {
 
 void serviceLightSleep() {
   if (!lightSleepSafeToEnter()) return;
+  rgbLedWrite(Config::BUTTON_RGB_LED_PIN, 0, 0, 0);
   gpio_wakeup_enable(static_cast<gpio_num_t>(Config::BUTTON_Y), GPIO_INTR_HIGH_LEVEL);
   gpio_wakeup_enable(static_cast<gpio_num_t>(Config::BUTTON_Z), GPIO_INTR_HIGH_LEVEL);
   gpio_wakeup_enable(static_cast<gpio_num_t>(Config::BUTTON_CTRL), GPIO_INTR_HIGH_LEVEL);
@@ -3603,6 +3604,9 @@ void printUartHelp() {
   Serial.println("wifi shutdown on|off         Save automatic post-startup Wi-Fi shutdown");
   Serial.println("light sleep                 Show persistent Light Sleep setting");
   Serial.println("light sleep on|off          Enable/disable persistent Light Sleep");
+  Serial.println("night guard [on|off]       Persistent 1% audio safeguard");
+  Serial.println("button feedback on|off      Enable/disable RGB button feedback (default OFF)");
+  Serial.println("button feedback combo on|off Enable/disable combo colors (default OFF)");
   Serial.println("clock set YYYY-MM-DD HH:MM:SS  Set simulated local time");
   Serial.println("clock advance <minutes>      Advance simulated clock");
   Serial.println("test start                   Clear RAM test-day state and show START screen");
@@ -3616,10 +3620,8 @@ void printUartHelp() {
   Serial.println("csv reload                   Reload all CSV files from LittleFS root");
   Serial.println("screen                       Print the full current screen text");
   Serial.println("lcd LINE1|LINE2              Test a two-line LCD message");
-  Serial.println("contrast <0-100>             Set LCD contrast duty");
-  Serial.println("contrast hz <1000-40000>     Set contrast PWM frequency");
-  Serial.println("backlight <pwm|on|off|0-100> Set backlight mode / PWM brightness");
-  Serial.println("backlight hz <500-40000>     Set backlight PWM frequency");
+  Serial.println("contrast                      External resistor contrast; PWM disabled");
+  Serial.println("backlight on|off             Direct GPIO backlight control");
   Serial.println("                               (hold Z+Y+Ctrl 3s to toggle no-sleep mode)");
   Serial.println("night guard [on|off]         Persistently cap ALL audio output at 1% (default ON)");
   Serial.println("night guard on|off           Persistently cap audio at 1% (default ON)");
@@ -3629,7 +3631,7 @@ void printUartHelp() {
   Serial.println("                              Default: dididi 12 100 25 20 1600 3 500");
   Serial.println("stop                         Stop a debug audio test");
   Serial.println("freq <hz> / duty <pct>       Legacy LCD contrast controls");
-  Serial.println("pwm <hz> <pct> / on / off    LCD contrast PWM; active LOW (default 36 kHz)");
+  Serial.println("pwm / freq / duty / on / off Legacy contrast commands; PWM disabled");
   Serial.println("relay pulse [ms] or tr [ms]  Pulse both relays together (sleep/start only)");
   Serial.println("verbose on|off               Print LCD text and physical Y/Z/Ctrl presses");
   Serial.println("Terminal: echo | Backspace | Delete | arrows edit / browse command history");
@@ -3885,6 +3887,27 @@ void processUartCommand(String command) {
     setLightSleepEnabled(true);
   } else if (lower == "light sleep off") {
     setLightSleepEnabled(false);
+  } else if (lower == "button feedback") {
+    Serial.printf("[buttons] RGB feedback: %s; combo colors: %s.\n",
+                  buttonFeedbackEnabled ? "ON" : "OFF",
+                  buttonFeedbackComboEnabled ? "ON" : "OFF");
+  } else if (lower == "button feedback on") {
+    buttonFeedbackEnabled = true;
+    if (preferencesReady) preferences.putBool("button_rgb_v2", true);
+    Serial.println("[buttons] RGB feedback ENABLED and saved.");
+  } else if (lower == "button feedback off") {
+    buttonFeedbackEnabled = false;
+    if (preferencesReady) preferences.putBool("button_rgb_v2", false);
+    updateButtonFeedback();
+    Serial.println("[buttons] RGB feedback DISABLED and saved.");
+  } else if (lower == "button feedback combo on") {
+    buttonFeedbackComboEnabled = true;
+    if (preferencesReady) preferences.putBool("button_combo", true);
+    Serial.println("[buttons] RGB combo colors ENABLED and saved.");
+  } else if (lower == "button feedback combo off") {
+    buttonFeedbackComboEnabled = false;
+    if (preferencesReady) preferences.putBool("button_combo", false);
+    Serial.println("[buttons] RGB combo colors DISABLED and saved.");
   } else if (lower == "buttons") {
     Serial.println("Y = YES/DONE/CONTINUE (GPIO 12); Z = NO/ALT/BACK (GPIO 13).");
     Serial.println("Ctrl=GPIO 14; Ctrl+Z undo; Ctrl+Y redo; hold Ctrl 5s=torch.");
@@ -3919,7 +3942,7 @@ void processUartCommand(String command) {
                          currentMinuteOfDay(local) < testDay.fajrMinute;
       resetDailyState(makeDateKey(local));
       transition(State::START_PROMPT);
-      Serial.println("[test] Fresh RAM-only test day. Press D or inject: button D.");
+      Serial.println("[test] Fresh RAM-only test day. Press Y or inject: button Y.");
     }
   } else if (lower == "clock real") {
     changeDebugSpeed(1);
@@ -3945,14 +3968,14 @@ void processUartCommand(String command) {
       Serial.printf("[debug] Time and countdown speed set to %ldx.\n", value);
       printClockStatus();
     }
-  } else if (lower == "button c" || lower == "press c") {
+  } else if (lower == "button z" || lower == "press z" || lower == "button c" || lower == "press c") {
     debugSessionActive = true;
-    Serial.println("[button] Simulated C press.");
-    processButtonCommand(Button::C);
-  } else if (lower == "button d" || lower == "press d") {
+    Serial.println("[button] Simulated Z press.");
+    processButtonCommand(Button::Z);
+  } else if (lower == "button y" || lower == "press y" || lower == "button d" || lower == "press d") {
     debugSessionActive = true;
-    Serial.println("[button] Simulated D press.");
-    processButtonCommand(Button::D);
+    Serial.println("[button] Simulated Y press.");
+    processButtonCommand(Button::Y);
   } else if (lower == "undo") {
     requestHistoryOperation(HistoryOperation::UNDO);
   } else if (lower == "redo") {
@@ -4025,67 +4048,39 @@ void processUartCommand(String command) {
         Serial.println("[lcd] Backlight OFF (GPIO HIGH; PWM detached).");
       }
     } else if (value == "pwm") {
-      if (setLcdBacklightMode(LcdBacklightMode::PWM)) {
-        Serial.printf("[lcd] Backlight PWM: %u%% at %lu Hz.\n", lcdBacklightPercent,
-                      static_cast<unsigned long>(lcdBacklightFrequency));
-      }
+      Serial.println("[lcd] Backlight PWM is disabled; use on or off.");
     } else {
       long percent = 0;
       if (!parsePercentValue(value, percent)) {
         Serial.println("Usage: backlight <pwm|on|off|0..100>");
       } else {
         lcdBacklightPercent = static_cast<uint8_t>(percent);
-        if (setLcdBacklightMode(LcdBacklightMode::PWM)) {
-          Serial.printf("[lcd] Backlight PWM: %u%%\n", lcdBacklightPercent);
-        }
+        if (percent == 0) setLcdBacklightMode(LcdBacklightMode::OFF);
+        else setLcdBacklightMode(LcdBacklightMode::ON);
+        Serial.printf("[lcd] Backlight power request %ld%% mapped to %s.\n",
+                      percent, percent == 0 ? "OFF" : "ON");
       }
     }
   } else if (lower.startsWith("pwm ")) {
-    unsigned long frequency = 0;
-    int percent = -1;
-    if (sscanf(lower.c_str(), "pwm %lu %d", &frequency, &percent) != 2 ||
-        frequency < 1000 || frequency > 40000 || percent < 0 || percent > 100) {
-      Serial.println("Usage: pwm <1000..40000 Hz> <0..100 percent>");
-    } else {
-      uint32_t actual = pwmChangeFrequencyCompat(Config::LCD_CONTRAST, LCD_PWM_CHANNEL,
-          static_cast<uint32_t>(frequency), Config::LCD_PWM_BITS);
-      if (actual == 0) Serial.println("[lcd] PWM frequency change failed.");
-      else {
-        lcdContrastFrequency = actual;
-        lcdContrastPercent = static_cast<uint8_t>(percent);
-        lcdContrastEnabled = true;
-        applyLcdContrast();
-        Serial.println("[lcd] PWM settings applied.");
-      }
-    }
+    Serial.println("[lcd] Contrast PWM is disabled; contrast uses the external resistor.");
   } else if (lower.startsWith("freq ")) {
-    long frequency = lower.substring(5).toInt();
-    if (frequency < 1000 || frequency > 40000) {
-      Serial.println("Frequency must be 1000..40000 Hz.");
-    } else {
-      uint32_t actual = pwmChangeFrequencyCompat(Config::LCD_CONTRAST, LCD_PWM_CHANNEL,
-          static_cast<uint32_t>(frequency), Config::LCD_PWM_BITS);
-      if (actual == 0) Serial.println("[lcd] Frequency change failed.");
-      else { lcdContrastFrequency = actual; applyLcdContrast(); Serial.printf("[lcd] %lu Hz\n", static_cast<unsigned long>(actual)); }
-    }
+    Serial.println("[lcd] Contrast PWM is disabled; contrast uses the external resistor.");
   } else if (lower.startsWith("duty ")) {
-    long percent = lower.substring(5).toInt();
-    if (percent < 0 || percent > 100) Serial.println("Duty must be 0..100 percent.");
-    else { lcdContrastPercent = static_cast<uint8_t>(percent); lcdContrastEnabled = true; applyLcdContrast(); Serial.printf("[lcd] %u%%\n", lcdContrastPercent); }
+    Serial.println("[lcd] Contrast PWM is disabled; contrast uses the external resistor.");
   } else if (lower == "on") {
-    lcdContrastEnabled = true; applyLcdContrast(); Serial.println("[lcd] Contrast PWM ON (active LOW).");
+    Serial.println("[lcd] Contrast PWM is disabled; contrast uses the external resistor.");
   } else if (lower == "off") {
-    lcdContrastEnabled = false; applyLcdContrast(); Serial.println("[lcd] Contrast OFF (GPIO HIGH).");
-  } else if (lower == "audio safeguard") {
+    Serial.println("[lcd] Contrast PWM is disabled; contrast uses the external resistor.");
+  } else if (lower == "audio safeguard" || lower == "night guard") {
     Serial.printf("[audio] Safeguard: %s (maximum %u%%).\n",
                   audioSafeguardEnabled ? "ON" : "OFF",
                   audioSafeguardEnabled ? Config::AUDIO_SAFEGUARD_MAX_PERCENT : 100);
-  } else if (lower == "audio safeguard on") {
+  } else if (lower == "audio safeguard on" || lower == "night guard on") {
     setAudioSafeguard(true);
-  } else if (lower == "audio safeguard off") {
+  } else if (lower == "audio safeguard off" || lower == "night guard off") {
     setAudioSafeguard(false);
-  } else if (lower.startsWith("audio safeguard ")) {
-    Serial.println("Usage: audio safeguard [on|off]");
+  } else if (lower.startsWith("audio safeguard ") || lower.startsWith("night guard ")) {
+    Serial.println("Usage: night guard [on|off]");
   } else if (lower == "volume" || lower.startsWith("volume ")) {
     if (lower == "volume") {
       Serial.printf("[audio] Volume: %u%% requested, %u%% effective.\n",
@@ -4830,11 +4825,6 @@ void setupHardware() {
   lcdContrastPercent = Config::LCD_CONTRAST_PERCENT;
   lcdBacklightPercent = savedLcdPowerPercent;
   lcdBacklightMode = LcdBacklightMode::ON;
-  // XTAL-backed LEDC keeps the active-low contrast PWM running during Light
-  // Sleep instead of depending on the APB clock that stops with the CPU.
-#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
-  ledcSetClockSource(LEDC_USE_XTAL_CLK);
-#endif
   pinMode(Config::LCD_BACKLIGHT, OUTPUT);
   digitalWrite(Config::LCD_BACKLIGHT, LOW); // Active-LOW direct mode: backlight ON, PWM detached.
 
@@ -4851,10 +4841,9 @@ void setupHardware() {
   pinMode(Config::BUTTON_E, INPUT_PULLDOWN);
 
   lcd.begin(16, 2);
-  if (!pwmAttachPin(Config::LCD_CONTRAST, LCD_PWM_CHANNEL, Config::LCD_PWM_HZ, Config::LCD_PWM_BITS)) {
-    Serial.println("[display] Contrast PWM initialization failed.");
-  }
-  applyLcdContrast(); // Active-LOW contrast output: LOW = ON.
+  // Contrast is supplied by the external resistor circuit. Keep the legacy
+  // PWM implementation available, but do not claim or drive this pin.
+  pinMode(Config::LCD_CONTRAST, INPUT);
   if (!setLcdBacklightMode(LcdBacklightMode::ON)) {
     Serial.println("[display] Backlight direct-ON initialization failed.");
   }
@@ -5026,7 +5015,7 @@ void runPhysicalButtonDiagnostic(DiagnosticResults &results,
 
 void recordManualDiagnostic(DiagnosticResults &results, const char *label) {
   waitForDiagnosticButtonsReleased();
-  setLcdRows(label, "Y=PASS Z=FAIL C=SKIP");
+  setLcdRows(label, "Y=PASS Z=FAIL");
   Serial.printf("[test] %s: touch Y=pass, Z=fail, Ctrl=skip (30 s).\n", label);
 
   const DiagnosticKey choice = waitForDiagnosticKey(30000);
@@ -5084,48 +5073,20 @@ void runStartupSystemTest() {
   delay(1200);
   recordManualDiagnostic(results, "LCD TEXT OK?");
 
-  // 3. Sweep the active-LOW contrast PWM through several levels.
-  static const uint8_t contrastLevels[] = {15, 30, 45, 60, 75, 90, 100};
-  lcdContrastEnabled = true;
-  for (uint8_t level : contrastLevels) {
-    lcdContrastPercent = level;
-    applyLcdContrast();
-    setLcdRows("CONTRAST TEST", String("LEVEL ") + String(level) + "%");
-    Serial.printf("[test] LCD contrast output set to %u%%.\n", level);
-    delay(850);
-  }
-  lcdContrastPercent = Config::LCD_CONTRAST_PERCENT;
-  lcdContrastEnabled = true;
-  applyLcdContrast();
+  // Contrast is now set by the external resistor network.
+  setLcdRows("CONTRAST TEST", "EXTERNAL RESISTOR");
   recordManualDiagnostic(results, "CONTRAST OK?");
 
-  // 4. Verify direct backlight ON/OFF and PWM brightness levels.
-  bool backlightPwmOk = true;
+  // 4. Verify the two supported direct GPIO backlight modes.
   setLcdBacklightMode(LcdBacklightMode::ON);
   setLcdRows("BACKLIGHT TEST", "DIRECT ON");
   delay(700);
-
-  backlightPwmOk = setLcdBacklightMode(LcdBacklightMode::PWM);
-  if (backlightPwmOk) {
-    static const uint8_t brightnessLevels[] = {15, 40, 70, 100};
-    for (uint8_t level : brightnessLevels) {
-      lcdBacklightPercent = level;
-      applyLcdBacklight();
-      setLcdRows("BACKLIGHT PWM", String("LEVEL ") + String(level) + "%");
-      Serial.printf("[test] LCD backlight PWM set to %u%%.\n", level);
-      delay(800);
-    }
-  } else {
-    Serial.println("[test] FAIL: LCD backlight PWM could not attach.");
-  }
-
   setLcdBacklightMode(LcdBacklightMode::OFF);
   setLcdRows("BACKLIGHT TEST", "DIRECT OFF");
   delay(700);
   setLcdBacklightMode(LcdBacklightMode::ON);
   lcdBacklightPercent = savedLcdPowerPercent;
   recordManualDiagnostic(results, "BACKLIGHT OK?");
-  if (!backlightPwmOk) recordDiagnostic(results, false, "Backlight PWM attach");
 
   // 5. Play the configured DIDIDI pattern through the existing audio safeguard.
   setLcdRows("AUDIO TEST", "LISTEN FOR TONE");
@@ -5155,7 +5116,7 @@ void runStartupSystemTest() {
 
   // 6. Relay test is separately confirmed because it energizes connected loads.
   waitForDiagnosticButtonsReleased();
-  setLcdRows("RELAY TEST?", "Y=RUN Z/C=SKIP");
+  setLcdRows("RELAY TEST?", "Y=RUN CTRL=SKIP");
   Serial.println("[test] Relay test will energize left/right relay outputs separately and together.");
   choice = DiagnosticKey::NONE;
   while (choice != DiagnosticKey::D &&
@@ -5237,7 +5198,9 @@ void setup() {
       ? preferences.getBool("light_sleep", Config::LIGHT_SLEEP_DEFAULT)
       : Config::LIGHT_SLEEP_DEFAULT;
   buttonFeedbackEnabled = preferencesReady
-      ? preferences.getBool("button_rgb", true) : true;
+      ? preferences.getBool("button_rgb_v2", false) : false;
+  buttonFeedbackComboEnabled = preferencesReady
+      ? preferences.getBool("button_combo", false) : false;
   savedLcdPowerPercent = preferencesReady
       ? preferences.getUChar("lcd_power", Config::LCD_BACKLIGHT_DEFAULT_PERCENT)
       : Config::LCD_BACKLIGHT_DEFAULT_PERCENT;

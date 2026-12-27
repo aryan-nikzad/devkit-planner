@@ -16,8 +16,8 @@ Firmware for the V4 Daily Plan Assistant on an ESP32-S3-WROOM-1-N16R8 board.
 |---|---:|---|
 | LCD RS / EN | 17 / 18 | HD44780, 16×2 |
 | LCD D4–D7 | 16 / 15 / 7 / 6 | 4-bit interface |
-| LCD backlight | 5 | Active LOW: GPIO LOW = ON, GPIO HIGH = OFF; default direct ON; optional PWM at 36 kHz / 10-bit (above the audible band to avoid amplifier whine) |
-| LCD contrast | 4 | Active-LOW 36 kHz PWM, 10-bit, default 60% |
+| LCD backlight | 5 | Two direct-GPIO modes only: LOW = ON, HIGH = OFF; no PWM or dim mode |
+| LCD contrast | 4 | Unused by firmware; contrast is set by the external resistor network |
 | Button Y | 12 | Yes / main action |
 | Button Z | 13 | No / alternate / back |
 | Button Ctrl | 14 | Modifier; Ctrl+Z undo, Ctrl+Y redo, hold 5 seconds for torch (never while Y or Z is touched) |
@@ -41,14 +41,14 @@ The LCD no longer horizontally scrolls long prompts. Each row is fitted to 16 co
 
 - **Idle lock**: after the selected screen timeout with no key press, the backlight turns off and the screen locks. Any accepted key press (including undo/redo and plain Y/Z presses) restarts the timeout countdown.
 - **Wake pattern**: the lock releases only after the exact `Ctrl, Z, Y, Ctrl, Z, Y` sequence.
-- **Peek**: while locked, any button release that does not complete the wake pattern flashes the backlight at 20% PWM (36 kHz) for 5 seconds and then returns to the dark lock screen.
+- **Peek**: disabled. While locked, buttons do not turn the backlight on until the full wake pattern is completed.
 - **No-sleep mode**: holding Y + Z + Ctrl together for at least 3 seconds toggles no-sleep mode, in which the backlight never auto-dims and a locked screen is re-lit immediately. The same 3-second chord toggles it off. Each toggle prints a UART message and shows a 4-second LCD notice (`NO-SLEEP ON` / `NO-SLEEP OFF`) that restores the previous screen afterwards. The three-button hold is fully suppressed: its releases never trigger undo/redo, single presses, the wake pattern, or the torch, and the torch can never fire while any other pad is touched, no matter how long the chord is held.
 - **Boot timeout picker**: at every boot, after the hardware diagnostic, the screen prompts `SCREEN TIMEOUT` with the current value. Ctrl tabs through 5, 15, 30, 45, 60, 120 seconds, Y selects and saves the value to NVS (`lcd_idle_s`), and Z keeps the saved value and exits. While the picker is open the backlight stays on and the picker owns the buttons.
 
 ### ESP32 Light Sleep and power control
 
 - Genuine ESP32-S3 Light Sleep is enabled by default and persisted in NVS as `light_sleep`.
-- Light Sleep begins only after the LCD idle lock has turned the active-low backlight off. The LCD text and contrast PWM remain retained; the contrast LEDC clock is switched to the XTAL source so it is not dependent on the APB clock stopped during sleep.
+- Light Sleep begins only after the LCD idle lock has turned the active-low backlight off. LCD text remains retained; no LCD contrast or backlight PWM peripheral is initialized.
 - Y, Z, or Ctrl wakes the chip immediately. UART/USB wake handles console traffic without a periodic timer tick.
 - Light Sleep is suppressed during alarms, active timers, the startup timeout picker, debug audio/relay tests, flashlight operation, no-sleep mode, or while a button is touched.
 - The saved timeout controls startup-picker illumination too. With factory defaults, the picker backlight turns off after 15 seconds of inactivity; if the user selects another timeout, that value is persisted and used on future boots. Any button wakes the picker again.
@@ -57,9 +57,9 @@ The LCD no longer horizontally scrolls long prompts. Each row is fitted to 16 co
 
 ### RGB button feedback and LCD power
 
-- The built-in ESP32-S3 RGB LED gives feedback while a touch input is held: green for Y, red for Z, and light blue for Ctrl. It is enabled by default and persisted in NVS.
-- UART commands: `button feedback`, `button feedback on`, and `button feedback off`.
-- LCD backlight power is independently configurable from 0 to 100 percent and persisted in NVS. Use `lcd power` to inspect it or `lcd power <0-100>` to set it. This controls backlight brightness only; LCD contrast PWM remains separate and active during Light Sleep.
+- The built-in ESP32-S3 RGB LED gives optional feedback while a touch input is held: green for Y, cyan for Z, and light blue for Ctrl. Feedback is disabled by default and persisted in NVS. Optional combo colors are also disabled by default. The new `button_rgb_v2` setting intentionally ignores the older enabled value after upgrade.
+- UART commands: `button feedback`, `button feedback on|off`, and `button feedback combo on|off`.
+- LCD backlight is strictly ON or OFF by direct GPIO; contrast is handled by the external resistor network. No LCD PWM is initialized or used.
 
 ## Prayer database
 
@@ -162,17 +162,13 @@ Other available commands:
 |---|---|
 | `lcd HELLO|WORLD` | Display two custom LCD test rows |
 | `contrast 40` | Set contrast duty to 40% |
-| `contrast hz 36000` | Set contrast PWM frequency |
-| `backlight pwm` | Select PWM brightness control (default 36 kHz, 10-bit); startup default is direct ON |
-| `backlight on` / `backlight off` | Detach PWM and drive GPIO 5 directly (LOW = ON, HIGH = OFF) |
-| `backlight 35` | Set brightness to 35% and select PWM mode |
-| `backlight hz 36000` | Set PWM frequency (500–40000 Hz); applies immediately in PWM mode |
+| `backlight on` / `backlight off` | Drive GPIO 5 directly (LOW = ON, HIGH = OFF) |
+| `backlight pwm` / `backlight <percent>` | Rejected/legacy; PWM and dim brightness modes are disabled |
 | `volume 20` | Set speaker/AUX signal amplitude (0–100%) |
 | `beep 1000 250 20` | Generate a 1 kHz tone for 250 ms at 20% signal amplitude |
 | `dididi` | Play the configured DIDIDI pattern |
 | `stop` | Stop a running debug audio test |
-| `freq 36000` / `duty 40` / `pwm 36000 40` | Legacy PWM aliases for LCD contrast |
-| `on` / `off` | Enable or disable LCD contrast PWM |
+| `freq` / `duty` / `pwm` / `on` / `off` | Legacy contrast PWM commands retained but inactive; contrast is external |
 | `ts 0.5 1000` | Legacy speaker-test syntax at the current volume |
 | `relay pulse 300` | Pulse both relays together for 300 ms |
 | `tr 300` | Legacy relay-test alias; both relay outputs pulse together |
