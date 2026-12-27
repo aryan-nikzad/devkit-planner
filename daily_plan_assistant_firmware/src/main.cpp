@@ -472,6 +472,8 @@ bool lcdTimeoutPickerRendering = false;
 bool buttonFeedbackEnabled = true;
 bool buttonFeedbackComboEnabled = false;
 uint8_t savedLcdPowerPercent = Config::LCD_BACKLIGHT_DEFAULT_PERCENT;
+uint32_t lightSleepBlockedUntilMs = 0;
+bool lightSleepFailureReported = false;
 void beginLcdPeek();
 void endLcdPeek();
 void serviceLightSleep();
@@ -3580,6 +3582,7 @@ void setLightSleepEnabled(bool enabled) {
 }
 
 bool lightSleepSafeToEnter() {
+  if (static_cast<int32_t>(millis() - lightSleepBlockedUntilMs) < 0) return false;
   if (!lightSleepEnabled || !lcdIdleOff || lcdBacklightMode != LcdBacklightMode::OFF ||
       lcdTimeoutPickerActive) return false;
   if (noSleepMode || isAlarmState() || wakeAlarmActive || debugToneActive || debugDididiActive ||
@@ -3593,14 +3596,32 @@ bool lightSleepSafeToEnter() {
 void serviceLightSleep() {
   if (!lightSleepSafeToEnter()) return;
   rgbLedWrite(Config::BUTTON_RGB_LED_PIN, 0, 0, 0);
-  gpio_wakeup_enable(static_cast<gpio_num_t>(Config::BUTTON_Y), GPIO_INTR_HIGH_LEVEL);
-  gpio_wakeup_enable(static_cast<gpio_num_t>(Config::BUTTON_Z), GPIO_INTR_HIGH_LEVEL);
-  gpio_wakeup_enable(static_cast<gpio_num_t>(Config::BUTTON_CTRL), GPIO_INTR_HIGH_LEVEL);
-  esp_sleep_enable_gpio_wakeup();
-  esp_sleep_enable_uart_wakeup(0);
-  esp_sleep_enable_usb_wakeup();
+  const esp_err_t yWake = gpio_wakeup_enable(static_cast<gpio_num_t>(Config::BUTTON_Y), GPIO_INTR_HIGH_LEVEL);
+  const esp_err_t zWake = gpio_wakeup_enable(static_cast<gpio_num_t>(Config::BUTTON_Z), GPIO_INTR_HIGH_LEVEL);
+  const esp_err_t ctrlWake = gpio_wakeup_enable(static_cast<gpio_num_t>(Config::BUTTON_CTRL), GPIO_INTR_HIGH_LEVEL);
+  const esp_err_t gpioWake = esp_sleep_enable_gpio_wakeup();
+  if (yWake != ESP_OK || zWake != ESP_OK || ctrlWake != ESP_OK || gpioWake != ESP_OK) {
+    lightSleepBlockedUntilMs = millis() + 5000;
+    if (!lightSleepFailureReported) {
+      Serial.printf("[power] Light sleep wake setup failed: Y=%s Z=%s Ctrl=%s GPIO=%s\n",
+                    esp_err_to_name(yWake), esp_err_to_name(zWake),
+                    esp_err_to_name(ctrlWake), esp_err_to_name(gpioWake));
+      lightSleepFailureReported = true;
+    }
+    return;
+  }
   const esp_err_t result = esp_light_sleep_start();
-  if (result != ESP_OK) Serial.printf("[power] Light sleep failed: %s\n", esp_err_to_name(result));
+  lightSleepBlockedUntilMs = millis() + 250;
+  if (result != ESP_OK) {
+    lightSleepBlockedUntilMs = millis() + 5000;
+    if (!lightSleepFailureReported) {
+      Serial.printf("[power] Light sleep failed: %s; retrying in 5 seconds.\n",
+                    esp_err_to_name(result));
+      lightSleepFailureReported = true;
+    }
+  } else {
+    lightSleepFailureReported = false;
+  }
 }
 
 void printUartHelp() {
