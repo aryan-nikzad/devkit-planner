@@ -19,7 +19,6 @@ constexpr uint8_t LCD_BACKLIGHT_PERCENT = 100;
 constexpr uint8_t LCD_PEEK_BACKLIGHT_PERCENT = 20; // Locked-screen dim flash on a non-unlock key.
 constexpr uint16_t LCD_PEEK_MS = 5000;             // Duration of the locked-screen dim flash.
 constexpr uint32_t STARTUP_SCREEN_MAX_MS = 60000;  // Never keep boot UI lit forever.
-constexpr uint32_t LIGHT_SLEEP_TICK_US = 500000;   // Wake periodically for clock/UART service.
 
 // TTP223 touch-module outputs are LOW at rest and HIGH while touched.
 constexpr uint8_t BUTTON_Y = 12;  // Yes / main action.
@@ -39,6 +38,9 @@ constexpr uint16_t NO_SLEEP_CHORD_HOLD_MS = 3000; // Z+Y+Ctrl must all be held t
 constexpr uint32_t FLASHLIGHT_AUTO_OFF_MS = 10UL * 60UL * 1000UL;
 constexpr uint8_t HISTORY_CAPACITY = 24;
 constexpr bool LIGHT_SLEEP_DEFAULT = true;
+constexpr uint8_t LCD_BACKLIGHT_DEFAULT_PERCENT = 100;
+constexpr uint8_t BUTTON_RGB_BRIGHTNESS = 32;
+constexpr uint8_t BUTTON_RGB_LED_PIN = 48; // ESP32-S3 DevKitC-1 built-in addressable RGB LED.
 
 // Both relays are active LOW and are driven together as redundant wake-light outputs.
 constexpr uint8_t RELAY_LEFT = 2;

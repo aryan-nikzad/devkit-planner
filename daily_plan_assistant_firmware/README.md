@@ -49,10 +49,17 @@ The LCD no longer horizontally scrolls long prompts. Each row is fitted to 16 co
 
 - Genuine ESP32-S3 Light Sleep is enabled by default and persisted in NVS as `light_sleep`.
 - Light Sleep begins only after the LCD idle lock has turned the active-low backlight off. The LCD text and contrast PWM remain retained; the contrast LEDC clock is switched to the XTAL source so it is not dependent on the APB clock stopped during sleep.
-- Y, Z, or Ctrl wakes the chip immediately. A 500 ms timer wake keeps the UART console and clock service responsive, so UART commands may take up to half a second to be handled.
+- Y, Z, or Ctrl wakes the chip immediately. UART/USB wake handles console traffic without a periodic timer tick.
 - Light Sleep is suppressed during alarms, active timers, the startup timeout picker, debug audio/relay tests, flashlight operation, no-sleep mode, or while a button is touched.
-- The startup picker has a hard 60-second illumination limit. If no selection is made, the backlight is turned off and the normal lock/sleep path takes over; any button wakes the picker again.
+- The saved timeout controls startup-picker illumination too. With factory defaults, the picker backlight turns off after 15 seconds of inactivity; if the user selects another timeout, that value is persisted and used on future boots. Any button wakes the picker again.
 - UART commands: `light sleep` reports the setting, `light sleep on` enables and saves it, and `light sleep off` disables and saves it. The setting survives reboot and defaults to enabled when no NVS value exists.
+- The 500 ms periodic wake was removed to avoid amplifier ticking. UART/USB wake and button wake are event-driven.
+
+### RGB button feedback and LCD power
+
+- The built-in ESP32-S3 RGB LED gives feedback while a touch input is held: green for Y, red for Z, and light blue for Ctrl. It is enabled by default and persisted in NVS.
+- UART commands: `button feedback`, `button feedback on`, and `button feedback off`.
+- LCD backlight power is independently configurable from 0 to 100 percent and persisted in NVS. Use `lcd power` to inspect it or `lcd power <0-100>` to set it. This controls backlight brightness only; LCD contrast PWM remains separate and active during Light Sleep.
 
 ## Prayer database
 

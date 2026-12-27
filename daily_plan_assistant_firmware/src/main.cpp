@@ -469,10 +469,13 @@ constexpr size_t LCD_TIMEOUT_OPTION_COUNT = 6;
 size_t lcdTimeoutIndex = 1;
 bool lcdTimeoutPickerActive = false;
 bool lcdTimeoutPickerRendering = false;
-uint32_t startupScreenStartedMs = 0;
+bool buttonFeedbackEnabled = true;
+bool buttonFeedbackStateValid = false;
+uint8_t savedLcdPowerPercent = Config::LCD_BACKLIGHT_DEFAULT_PERCENT;
 void beginLcdPeek();
 void endLcdPeek();
 void serviceLightSleep();
+void updateButtonFeedback();
 bool isAlarmState();
 String normalizeButtonLabels(String text);
 
@@ -786,7 +789,7 @@ void serviceBacklightIdle() {
   }
   if (lcdTimeoutPickerActive) {
     lastUserActivityMs = millis();
-    if (static_cast<uint32_t>(millis() - startupScreenStartedMs) >= Config::STARTUP_SCREEN_MAX_MS) {
+    if (static_cast<uint32_t>(millis() - lastUserActivityMs) >= lcdIdleTimeoutMs) {
       setLcdBacklightMode(LcdBacklightMode::OFF);
       lcdIdleOff = true;
       lcdPeekActive = false;
@@ -834,7 +837,6 @@ void renderLcdTimeoutPicker() {
 
 void enableLcdTimeoutPicker() {
   lcdTimeoutPickerActive = true;
-  startupScreenStartedMs = millis();
   if (lcdIdleOff) {
     setLcdBacklightMode(LcdBacklightMode::ON);
     lcdIdleOff = false;
@@ -1683,11 +1685,29 @@ void endLcdPeek() {
   lcdPeekActive = false;
 }
 
+void updateButtonFeedback() {
+  if (!buttonFeedbackEnabled) {
+    rgbLedWrite(Config::BUTTON_RGB_LED_PIN, 0, 0, 0);
+    return;
+  }
+  if (buttonD.stablePressed) {
+    rgbLedWrite(Config::BUTTON_RGB_LED_PIN, 0, Config::BUTTON_RGB_BRIGHTNESS, 0);
+  } else if (buttonC.stablePressed) {
+    rgbLedWrite(Config::BUTTON_RGB_LED_PIN, Config::BUTTON_RGB_BRIGHTNESS, 0, 0);
+  } else if (buttonE.stablePressed) {
+    rgbLedWrite(Config::BUTTON_RGB_LED_PIN, 0, Config::BUTTON_RGB_BRIGHTNESS,
+                Config::BUTTON_RGB_BRIGHTNESS);
+  } else {
+    rgbLedWrite(Config::BUTTON_RGB_LED_PIN, 0, 0, 0);
+  }
+}
+
 InputAction readInputAction() {
   const uint32_t now = millis();
   const ButtonEdge zEdge = updateButtonInput(buttonC, now);
   const ButtonEdge yEdge = updateButtonInput(buttonD, now);
   const ButtonEdge ctrlEdge = updateButtonInput(buttonE, now);
+  updateButtonFeedback();
 
   // The boot picker owns all buttons. Ctrl advances, Y commits, and Z exits
   // without changing the saved value.
@@ -3566,7 +3586,8 @@ void serviceLightSleep() {
   gpio_wakeup_enable(static_cast<gpio_num_t>(Config::BUTTON_Z), GPIO_INTR_HIGH_LEVEL);
   gpio_wakeup_enable(static_cast<gpio_num_t>(Config::BUTTON_CTRL), GPIO_INTR_HIGH_LEVEL);
   esp_sleep_enable_gpio_wakeup();
-  esp_sleep_enable_timer_wakeup(Config::LIGHT_SLEEP_TICK_US);
+  esp_sleep_enable_uart_wakeup(0);
+  esp_sleep_enable_usb_wakeup();
   const esp_err_t result = esp_light_sleep_start();
   if (result != ESP_OK) Serial.printf("[power] Light sleep failed: %s\n", esp_err_to_name(result));
 }
@@ -4807,7 +4828,7 @@ void setupHardware() {
   // Always start with the LCD contrast output and backlight enabled.
   lcdContrastEnabled = true;
   lcdContrastPercent = Config::LCD_CONTRAST_PERCENT;
-  lcdBacklightPercent = Config::LCD_BACKLIGHT_PERCENT;
+  lcdBacklightPercent = savedLcdPowerPercent;
   lcdBacklightMode = LcdBacklightMode::ON;
   // XTAL-backed LEDC keeps the active-low contrast PWM running during Light
   // Sleep instead of depending on the APB clock that stops with the CPU.
@@ -5102,7 +5123,7 @@ void runStartupSystemTest() {
   setLcdRows("BACKLIGHT TEST", "DIRECT OFF");
   delay(700);
   setLcdBacklightMode(LcdBacklightMode::ON);
-  lcdBacklightPercent = Config::LCD_BACKLIGHT_PERCENT;
+  lcdBacklightPercent = savedLcdPowerPercent;
   recordManualDiagnostic(results, "BACKLIGHT OK?");
   if (!backlightPwmOk) recordDiagnostic(results, false, "Backlight PWM attach");
 
@@ -5185,7 +5206,7 @@ void runStartupSystemTest() {
   lcdContrastEnabled = true;
   lcdContrastPercent = Config::LCD_CONTRAST_PERCENT;
   applyLcdContrast();
-  lcdBacklightPercent = Config::LCD_BACKLIGHT_PERCENT;
+  lcdBacklightPercent = savedLcdPowerPercent;
   setLcdBacklightMode(LcdBacklightMode::ON);
 
   char summary[17];
@@ -5207,8 +5228,6 @@ void setup() {
 
   Serial.begin(115200);
   delay(150);
-  setupHardware();
-
   preferencesReady = preferences.begin("daily-plan", false);
   if (!preferencesReady) {
     Serial.println("[persist] ERROR: NVS unavailable; settings and progress are RAM-only.");
@@ -5217,6 +5236,25 @@ void setup() {
   lightSleepEnabled = preferencesReady
       ? preferences.getBool("light_sleep", Config::LIGHT_SLEEP_DEFAULT)
       : Config::LIGHT_SLEEP_DEFAULT;
+  buttonFeedbackEnabled = preferencesReady
+      ? preferences.getBool("button_rgb", true) : true;
+  savedLcdPowerPercent = preferencesReady
+      ? preferences.getUChar("lcd_power", Config::LCD_BACKLIGHT_DEFAULT_PERCENT)
+      : Config::LCD_BACKLIGHT_DEFAULT_PERCENT;
+  if (savedLcdPowerPercent > 100) savedLcdPowerPercent = Config::LCD_BACKLIGHT_DEFAULT_PERCENT;
+  lcdBacklightPercent = savedLcdPowerPercent;
+  // Apply the saved screen timeout before diagnostics and network setup so the
+  // startup UI cannot remain at an unconditional 15-second/default state.
+  const uint16_t savedTimeoutEarly = preferencesReady ? preferences.getUShort("lcd_idle_s", 15) : 15;
+  lcdTimeoutIndex = 1;
+  for (size_t i = 0; i < LCD_TIMEOUT_OPTION_COUNT; ++i) {
+    if (LCD_TIMEOUT_OPTIONS_S[i] == savedTimeoutEarly) {
+      lcdTimeoutIndex = i;
+      break;
+    }
+  }
+  lcdIdleTimeoutMs = static_cast<uint32_t>(LCD_TIMEOUT_OPTIONS_S[lcdTimeoutIndex]) * 1000UL;
+  setupHardware();
   audioSafeguardEnabled = preferencesReady
       ? preferences.getBool("audio_guard", Config::AUDIO_SAFEGUARD_DEFAULT)
       : Config::AUDIO_SAFEGUARD_DEFAULT;
@@ -5261,18 +5299,7 @@ void setup() {
     showMessage("TIME OR PRAYER CSV / NOT AVAILABLE - CHECK SETUP");
   }
 
-  // Boot-time screen timeout picker: Ctrl tabs options, Y selects, Z keeps.
-  {
-    const uint16_t savedTimeout = preferencesReady ? preferences.getUShort("lcd_idle_s", 15) : 15;
-    lcdTimeoutIndex = 1;
-    for (size_t i = 0; i < LCD_TIMEOUT_OPTION_COUNT; ++i) {
-      if (LCD_TIMEOUT_OPTIONS_S[i] == savedTimeout) {
-        lcdTimeoutIndex = i;
-        break;
-      }
-    }
-    lcdIdleTimeoutMs = static_cast<uint32_t>(LCD_TIMEOUT_OPTIONS_S[lcdTimeoutIndex]) * 1000UL;
-  }
+  // Boot-time screen timeout picker uses the value loaded before diagnostics.
   enableLcdTimeoutPicker();
 
   Serial.println("\nDaily Plan Assistant V4 firmware initialized.");
