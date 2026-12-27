@@ -141,6 +141,7 @@ void speakerApplyVolume() {
 void speakerSilence() {
   if (speakerAttached) pwmWriteDuty(Config::SPEAKER, SPEAKER_PWM_CHANNEL, 0);
   else digitalWrite(Config::SPEAKER, LOW);
+  digitalWrite(Config::SPEAKER_ENABLE, LOW);
   speakerCurrentFrequency = 0;
 }
 
@@ -149,6 +150,7 @@ void speakerTone(uint16_t frequency) {
     speakerSilence();
     return;
   }
+  digitalWrite(Config::SPEAKER_ENABLE, HIGH);
   if (!speakerAttached) {
     if (!pwmAttachPin(Config::SPEAKER, SPEAKER_PWM_CHANNEL, frequency, Config::SPEAKER_PWM_BITS)) {
       pinMode(Config::SPEAKER, OUTPUT);
@@ -5235,6 +5237,8 @@ void setup() {
   // Drive the amplifier AUX input LOW as early as firmware can take control.
   pinMode(Config::SPEAKER, OUTPUT);
   digitalWrite(Config::SPEAKER, LOW);
+  pinMode(Config::SPEAKER_ENABLE, OUTPUT);
+  digitalWrite(Config::SPEAKER_ENABLE, LOW);
 
   Serial.begin(115200);
   delay(150);

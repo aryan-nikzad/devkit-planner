@@ -55,6 +55,7 @@ constexpr uint8_t RELAY_RIGHT = 42;
 
 // GPIO 1 is the existing tested PWM tone output connected to the amplifier AUX input.
 constexpr uint8_t SPEAKER = 1;
+constexpr uint8_t SPEAKER_ENABLE = 9; // HIGH enables the external amplifier.
 constexpr uint8_t SPEAKER_PWM_BITS = 10;
 constexpr uint8_t SPEAKER_VOLUME_PERCENT = 30; // Default AUX input amplitude; adjustable from UART.
 constexpr bool AUDIO_SAFEGUARD_DEFAULT = true; // Enabled by default and persisted in Preferences.
