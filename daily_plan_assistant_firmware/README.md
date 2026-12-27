@@ -16,16 +16,16 @@ Firmware for the V4 Daily Plan Assistant on an ESP32-S3-WROOM-1-N16R8 board.
 |---|---:|---|
 | LCD RS / EN | 17 / 18 | HD44780, 16×2 |
 | LCD D4–D7 | 16 / 15 / 7 / 6 | 4-bit interface |
-| LCD backlight | 5 | Active LOW: GPIO LOW = ON, GPIO HIGH = OFF; default direct ON; optional PWM at 5 kHz / 10-bit |
+| LCD backlight | 5 | Active LOW: GPIO LOW = ON, GPIO HIGH = OFF; default direct ON; optional PWM at 36 kHz / 10-bit (above the audible band to avoid amplifier whine) |
 | LCD contrast | 4 | Active-LOW 36 kHz PWM, 10-bit, default 60% |
 | Button Y | 12 | Yes / main action |
 | Button Z | 13 | No / alternate / back |
-| Button Ctrl | 14 | Modifier; Ctrl+Z undo, Ctrl+Y redo, hold 5 seconds for torch |
+| Button Ctrl | 14 | Modifier; Ctrl+Z undo, Ctrl+Y redo, hold 5 seconds for torch (never while Y or Z is touched) |
 | Audio / amplifier AUX | 1 | PWM tone output; amplifier input only |
 | Wake relay left | 2 | Active LOW |
 | Wake relay right | 42 | Active LOW; driven at the same time as left |
 
-During normal operation, Y is yes/done/main and Z is no/alternate/back. Ctrl+Z requests undo and Ctrl+Y requests redo; holding Ctrl for 5 seconds toggles both relay outputs as a torch. If a future menu needs tab navigation, Ctrl alone acts as Tab, Y as OK/yes, and Z as Back. The persistent night guard is enabled by default and limits effective audio output to 1%.
+During normal operation, Y is yes/done/main and Z is no/alternate/back. Ctrl+Z requests undo and Ctrl+Y requests redo; holding Ctrl alone for 5 seconds toggles both relay outputs as a torch (blocked whenever Y or Z is also touched). Holding Y+Z+Ctrl for 3 seconds toggles no-sleep mode. If a future menu needs tab navigation, Ctrl alone acts as Tab, Y as OK/yes, and Z as Back. The persistent night guard is enabled by default and limits effective audio output to 1%.
 
 ### Amplifier startup-noise prevention
 
@@ -36,6 +36,14 @@ GPIO 1 is the PWM audio output and may be high-impedance during the ESP32-S3 res
 The display is a physical 16-column × 2-row HD44780. Character size is fixed by the LCD hardware; the firmware cannot enlarge the font while retaining two rows. Instead, routine screens use plain-language wording and clear button hints. Long explanatory wording is retained in the source and can be inspected with the UART `screen` command or mirrored with `verbose on`.
 
 The LCD no longer horizontally scrolls long prompts. Each row is fitted to 16 columns. Timer screens use a short activity title on row 1 and the remaining time on row 2.
+
+## Screen lock, peek, no-sleep and timeout (V4 update)
+
+- **Idle lock**: after the selected screen timeout with no key press, the backlight turns off and the screen locks. Any accepted key press (including undo/redo and plain Y/Z presses) restarts the timeout countdown.
+- **Wake pattern**: the lock releases only after the exact `Ctrl, Z, Y, Ctrl, Z, Y` sequence.
+- **Peek**: while locked, any button release that does not complete the wake pattern flashes the backlight at 20% PWM (36 kHz) for 5 seconds and then returns to the dark lock screen.
+- **No-sleep mode**: holding Y + Z + Ctrl together for at least 3 seconds toggles no-sleep mode, in which the backlight never auto-dims and a locked screen is re-lit immediately. The same 3-second chord toggles it off. Each toggle prints a UART message and shows a 4-second LCD notice (`NO-SLEEP ON` / `NO-SLEEP OFF`) that restores the previous screen afterwards. The three-button hold is fully suppressed: its releases never trigger undo/redo, single presses, the wake pattern, or the torch, and the torch can never fire while any other pad is touched, no matter how long the chord is held.
+- **Boot timeout picker**: at every boot, after the hardware diagnostic, the screen prompts `SCREEN TIMEOUT` with the current value. Ctrl tabs through 5, 15, 30, 45, 60, 120 seconds, Y selects and saves the value to NVS (`lcd_idle_s`), Z keeps the saved value and exits. While the picker is open the backlight stays on and the picker owns the buttons.
 
 ## Prayer database
 
@@ -139,10 +147,10 @@ Other available commands:
 | `lcd HELLO|WORLD` | Display two custom LCD test rows |
 | `contrast 40` | Set contrast duty to 40% |
 | `contrast hz 36000` | Set contrast PWM frequency |
-| `backlight pwm` | Select PWM brightness control (5 kHz, 10-bit); startup default is direct ON |
+| `backlight pwm` | Select PWM brightness control (default 36 kHz, 10-bit); startup default is direct ON |
 | `backlight on` / `backlight off` | Detach PWM and drive GPIO 5 directly (LOW = ON, HIGH = OFF) |
 | `backlight 35` | Set brightness to 35% and select PWM mode |
-| `backlight hz 5000` | Set PWM frequency; applies immediately in PWM mode |
+| `backlight hz 36000` | Set PWM frequency (500–40000 Hz); applies immediately in PWM mode |
 | `volume 20` | Set speaker/AUX signal amplitude (0–100%) |
 | `beep 1000 250 20` | Generate a 1 kHz tone for 250 ms at 20% signal amplitude |
 | `dididi` | Play the configured DIDIDI pattern |
@@ -167,7 +175,7 @@ GPIO 1 provides a PWM tone output to the amplifier AUX/line input. The default f
 
 ## First-use checklist
 
-1. Verify the LCD text fits and the contrast is readable.
+1. Verify the LCD text fits and the contrast is readable. At the boot `SCREEN TIMEOUT` prompt, Ctrl tabs 5–120 seconds, Y saves, Z keeps the saved value.
 2. Run the boot hardware diagnostic and touch Y (GPIO 12), Z (GPIO 13), and Ctrl (GPIO 14) when prompted.
 3. Use `status` and `prayers` to inspect clock and CSV data.
 4. Use `beep 1000 250` to verify the amplifier path.
@@ -182,7 +190,7 @@ The earlier firmware had passed native C++11 syntax checks against local Arduino
 
 ## LCD text layout
 
-The physical display is a fixed 16-column by 2-row HD44780. Character size cannot be enlarged through software on this module, so routine prompts are converted to short two-row labels rather than horizontally scrolled. Each row is constrained to 16 characters. The full original wording remains available through `screen` or `verbose on` in UART. Meal stopwatches show elapsed/recommended time (for example `12m/25m`), countdowns show `MM:SS LEFT`, and call breaks show both the remaining time and the Y-to-end action. When the backlight is dark, all buttons are consumed by the lock screen until the exact `Ctrl, Z, Y, Ctrl, Z, Y` sequence is entered; only a five-second Ctrl hold can operate the torch while locked.
+The physical display is a fixed 16-column by 2-row HD44780. Character size cannot be enlarged through software on this module, so routine prompts are converted to short two-row labels rather than horizontally scrolled. Each row is constrained to 16 characters. The full original wording remains available through `screen` or `verbose on` in UART. Meal stopwatches show elapsed/recommended time (for example `12m/25m`), countdowns show `MM:SS LEFT`, and call breaks show both the remaining time and the Y-to-end action. When the backlight is dark, all buttons are consumed by the lock screen until the exact `Ctrl, Z, Y, Ctrl, Z, Y` sequence is entered; other locked presses only flash a 20% dim peek for 5 seconds (see "Screen lock, peek, no-sleep and timeout").
 
 ## Safe simulation session
 
