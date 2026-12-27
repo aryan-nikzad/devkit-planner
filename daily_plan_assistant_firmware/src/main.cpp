@@ -3615,6 +3615,7 @@ void printUartHelp() {
   Serial.println("light sleep                 Show persistent Light Sleep setting");
   Serial.println("light sleep on|off          Enable/disable persistent Light Sleep");
   Serial.println("night guard [on|off]       Persistent 1% audio safeguard");
+  Serial.println("pwm status                 Show speaker/LCD/backlight PWM state");
   Serial.println("button feedback on|off      Enable/disable RGB button feedback (default OFF)");
   Serial.println("button feedback combo on|off Enable/disable combo colors (default OFF)");
   Serial.println("clock set YYYY-MM-DD HH:MM:SS  Set simulated local time");
@@ -4089,6 +4090,13 @@ void processUartCommand(String command) {
     setAudioSafeguard(true);
   } else if (lower == "audio safeguard off" || lower == "night guard off") {
     setAudioSafeguard(false);
+  } else if (lower == "pwm status") {
+    Serial.printf("[pwm] speaker: %s, frequency: %u Hz, duty source active: %s\n",
+                  speakerAttached ? "ATTACHED" : "OFF",
+                  speakerCurrentFrequency,
+                  speakerAttached && speakerCurrentFrequency != 0 ? "YES" : "NO");
+    Serial.printf("[pwm] LCD contrast: DISABLED; backlight: DISABLED; mode: %s\n",
+                  lcdBacklightMode == LcdBacklightMode::ON ? "ON" : "OFF");
   } else if (lower.startsWith("audio safeguard ") || lower.startsWith("night guard ")) {
     Serial.println("Usage: night guard [on|off]");
   } else if (lower == "volume" || lower.startsWith("volume ")) {
@@ -4212,29 +4220,9 @@ void processUartCommand(String command) {
       Serial.println("[relay] Both relays pulsed together.");
     }
   } else if (lower.startsWith("contrast hz ")) {
-    long frequency = lower.substring(12).toInt();
-    if (frequency < 1000 || frequency > 40000) {
-      Serial.println("Contrast frequency must be 1000..40000 Hz.");
-    } else {
-      const uint32_t actual = pwmChangeFrequencyCompat(Config::LCD_CONTRAST, LCD_PWM_CHANNEL,
-          static_cast<uint32_t>(frequency), Config::LCD_PWM_BITS);
-      if (actual == 0) Serial.println("[lcd] Frequency change failed.");
-      else {
-        lcdContrastFrequency = actual;
-        applyLcdContrast();
-        Serial.printf("[lcd] Contrast PWM: %lu Hz.\n", static_cast<unsigned long>(actual));
-      }
-    }
+    Serial.println("[lcd] Contrast PWM is disabled; contrast uses the external resistor.");
   } else if (lower.startsWith("contrast ")) {
-    long percent = lower.substring(9).toInt();
-    if (percent < 0 || percent > 100) {
-      Serial.println("Contrast duty must be 0..100 percent.");
-    } else {
-      lcdContrastPercent = static_cast<uint8_t>(percent);
-      applyLcdContrast();
-      Serial.printf("[lcd] Contrast duty: %u%% at %lu Hz.\n", lcdContrastPercent,
-                    static_cast<unsigned long>(lcdContrastFrequency));
-    }
+    Serial.println("[lcd] Contrast PWM is disabled; contrast uses the external resistor.");
   } else if (lower.startsWith("beep")) {
     if (isAlarmState() || debugToneActive || debugDididiActive) {
       Serial.println("[audio] Refused: an application alarm/audio pattern is active.");
