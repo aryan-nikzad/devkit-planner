@@ -4,6 +4,8 @@
 #include <Preferences.h>
 #include <WiFi.h>
 #include <esp_sntp.h>
+#include <esp_sleep.h>
+#include <driver/gpio.h>
 #include <math.h>
 #include <time.h>
 #include <sys/time.h>
@@ -353,6 +355,7 @@ bool clockReady = false;
 bool wifiReady = false;
 bool wifiAutoShutdown = true; // Persisted: power Wi-Fi off after boot-time clock sync.
 bool preferencesReady = false;
+bool lightSleepEnabled = Config::LIGHT_SLEEP_DEFAULT;
 bool bootedBeforeFajr = false;
 bool wakeAlarmActive = false;
 bool startWindowCountdown = false;
@@ -466,8 +469,10 @@ constexpr size_t LCD_TIMEOUT_OPTION_COUNT = 6;
 size_t lcdTimeoutIndex = 1;
 bool lcdTimeoutPickerActive = false;
 bool lcdTimeoutPickerRendering = false;
+uint32_t startupScreenStartedMs = 0;
 void beginLcdPeek();
 void endLcdPeek();
+void serviceLightSleep();
 bool isAlarmState();
 String normalizeButtonLabels(String text);
 
@@ -781,6 +786,11 @@ void serviceBacklightIdle() {
   }
   if (lcdTimeoutPickerActive) {
     lastUserActivityMs = millis();
+    if (static_cast<uint32_t>(millis() - startupScreenStartedMs) >= Config::STARTUP_SCREEN_MAX_MS) {
+      setLcdBacklightMode(LcdBacklightMode::OFF);
+      lcdIdleOff = true;
+      lcdPeekActive = false;
+    }
     return;
   }
   if (static_cast<uint32_t>(millis() - lastUserActivityMs) >= lcdIdleTimeoutMs) {
@@ -824,6 +834,7 @@ void renderLcdTimeoutPicker() {
 
 void enableLcdTimeoutPicker() {
   lcdTimeoutPickerActive = true;
+  startupScreenStartedMs = millis();
   if (lcdIdleOff) {
     setLcdBacklightMode(LcdBacklightMode::ON);
     lcdIdleOff = false;
@@ -3529,6 +3540,37 @@ void setWifiAutoShutdown(bool enabled) {
   else wifiPowerOn();
 }
 
+void setLightSleepEnabled(bool enabled) {
+  lightSleepEnabled = enabled;
+  if (!preferencesReady || preferences.putBool("light_sleep", enabled) != sizeof(bool)) {
+    Serial.printf("[power] Light sleep %s in RAM, but saving to Preferences failed.\n",
+                  enabled ? "enabled" : "disabled");
+  } else {
+    Serial.printf("[power] Light sleep %s and saved.\n", enabled ? "ENABLED" : "DISABLED");
+  }
+}
+
+bool lightSleepSafeToEnter() {
+  if (!lightSleepEnabled || !lcdIdleOff || lcdTimeoutPickerActive) return false;
+  if (noSleepMode || isAlarmState() || wakeAlarmActive || debugToneActive || debugDididiActive ||
+      debugRelayPulseActive || flashlightActive || timerMode != TimerMode::NONE) return false;
+  if (buttonC.stablePressed || buttonD.stablePressed || buttonE.stablePressed ||
+      buttonC.lastRawPressed || buttonD.lastRawPressed || buttonE.lastRawPressed) return false;
+  if (Serial.available() > 0) return false;
+  return true;
+}
+
+void serviceLightSleep() {
+  if (!lightSleepSafeToEnter()) return;
+  gpio_wakeup_enable(static_cast<gpio_num_t>(Config::BUTTON_Y), GPIO_INTR_HIGH_LEVEL);
+  gpio_wakeup_enable(static_cast<gpio_num_t>(Config::BUTTON_Z), GPIO_INTR_HIGH_LEVEL);
+  gpio_wakeup_enable(static_cast<gpio_num_t>(Config::BUTTON_CTRL), GPIO_INTR_HIGH_LEVEL);
+  esp_sleep_enable_gpio_wakeup();
+  esp_sleep_enable_timer_wakeup(Config::LIGHT_SLEEP_TICK_US);
+  const esp_err_t result = esp_light_sleep_start();
+  if (result != ESP_OK) Serial.printf("[power] Light sleep failed: %s\n", esp_err_to_name(result));
+}
+
 void printUartHelp() {
   Serial.println("\n=== DAILY PLAN DEBUG CONSOLE ===");
   Serial.println("help                         Show this command list");
@@ -3538,6 +3580,8 @@ void printUartHelp() {
   Serial.println("wifi | wifi status           Show Wi-Fi radio, link and shutdown policy");
   Serial.println("wifi on | wifi off           Connect or power down Wi-Fi now");
   Serial.println("wifi shutdown on|off         Save automatic post-startup Wi-Fi shutdown");
+  Serial.println("light sleep                 Show persistent Light Sleep setting");
+  Serial.println("light sleep on|off          Enable/disable persistent Light Sleep");
   Serial.println("clock set YYYY-MM-DD HH:MM:SS  Set simulated local time");
   Serial.println("clock advance <minutes>      Advance simulated clock");
   Serial.println("test start                   Clear RAM test-day state and show START screen");
@@ -3813,6 +3857,13 @@ void processUartCommand(String command) {
     setWifiAutoShutdown(true);
   } else if (lower == "wifi shutdown off") {
     setWifiAutoShutdown(false);
+  } else if (lower == "light sleep") {
+    Serial.printf("[power] Light sleep: %s (default ON; sleeps after LCD lock).\n",
+                  lightSleepEnabled ? "ON" : "OFF");
+  } else if (lower == "light sleep on") {
+    setLightSleepEnabled(true);
+  } else if (lower == "light sleep off") {
+    setLightSleepEnabled(false);
   } else if (lower == "buttons") {
     Serial.println("Y = YES/DONE/CONTINUE (GPIO 12); Z = NO/ALT/BACK (GPIO 13).");
     Serial.println("Ctrl=GPIO 14; Ctrl+Z undo; Ctrl+Y redo; hold Ctrl 5s=torch.");
@@ -4758,6 +4809,11 @@ void setupHardware() {
   lcdContrastPercent = Config::LCD_CONTRAST_PERCENT;
   lcdBacklightPercent = Config::LCD_BACKLIGHT_PERCENT;
   lcdBacklightMode = LcdBacklightMode::ON;
+  // XTAL-backed LEDC keeps the active-low contrast PWM running during Light
+  // Sleep instead of depending on the APB clock that stops with the CPU.
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcSetClockSource(LEDC_USE_XTAL_CLK);
+#endif
   pinMode(Config::LCD_BACKLIGHT, OUTPUT);
   digitalWrite(Config::LCD_BACKLIGHT, LOW); // Active-LOW direct mode: backlight ON, PWM detached.
 
@@ -5158,6 +5214,9 @@ void setup() {
     Serial.println("[persist] ERROR: NVS unavailable; settings and progress are RAM-only.");
   }
   wifiAutoShutdown = preferencesReady ? preferences.getBool("wifi_auto_off", true) : true;
+  lightSleepEnabled = preferencesReady
+      ? preferences.getBool("light_sleep", Config::LIGHT_SLEEP_DEFAULT)
+      : Config::LIGHT_SLEEP_DEFAULT;
   audioSafeguardEnabled = preferencesReady
       ? preferences.getBool("audio_guard", Config::AUDIO_SAFEGUARD_DEFAULT)
       : Config::AUDIO_SAFEGUARD_DEFAULT;
@@ -5255,6 +5314,7 @@ void loop() {
   serviceBacklightIdle();
   serviceLcdNotice();
   refreshDisplayIfNeeded();
+  serviceLightSleep();
 
   // Work-over message: remain visible briefly before going to gym/library.
   if (state == State::WORK_PRECHECK && timerMode == TimerMode::CLOCK_WAIT &&

@@ -45,6 +45,15 @@ The LCD no longer horizontally scrolls long prompts. Each row is fitted to 16 co
 - **No-sleep mode**: holding Y + Z + Ctrl together for at least 3 seconds toggles no-sleep mode, in which the backlight never auto-dims and a locked screen is re-lit immediately. The same 3-second chord toggles it off. Each toggle prints a UART message and shows a 4-second LCD notice (`NO-SLEEP ON` / `NO-SLEEP OFF`) that restores the previous screen afterwards. The three-button hold is fully suppressed: its releases never trigger undo/redo, single presses, the wake pattern, or the torch, and the torch can never fire while any other pad is touched, no matter how long the chord is held.
 - **Boot timeout picker**: at every boot, after the hardware diagnostic, the screen prompts `SCREEN TIMEOUT` with the current value. Ctrl tabs through 5, 15, 30, 45, 60, 120 seconds, Y selects and saves the value to NVS (`lcd_idle_s`), and Z keeps the saved value and exits. While the picker is open the backlight stays on and the picker owns the buttons.
 
+### ESP32 Light Sleep and power control
+
+- Genuine ESP32-S3 Light Sleep is enabled by default and persisted in NVS as `light_sleep`.
+- Light Sleep begins only after the LCD idle lock has turned the active-low backlight off. The LCD text and contrast PWM remain retained; the contrast LEDC clock is switched to the XTAL source so it is not dependent on the APB clock stopped during sleep.
+- Y, Z, or Ctrl wakes the chip immediately. A 500 ms timer wake keeps the UART console and clock service responsive, so UART commands may take up to half a second to be handled.
+- Light Sleep is suppressed during alarms, active timers, the startup timeout picker, debug audio/relay tests, flashlight operation, no-sleep mode, or while a button is touched.
+- The startup picker has a hard 60-second illumination limit. If no selection is made, the backlight is turned off and the normal lock/sleep path takes over; any button wakes the picker again.
+- UART commands: `light sleep` reports the setting, `light sleep on` enables and saves it, and `light sleep off` disables and saves it. The setting survives reboot and defaults to enabled when no NVS value exists.
+
 ## Prayer database
 
 The current 2026 CSV is placed directly in `data/prayer2026.csv`. PlatformIO packages files in `data/` into LittleFS root. The firmware scans that root for every `.csv` file and reads `Date`, `Fajr`, `Dhuhr`, and `Maghrib` by header name. All other columns are ignored.
