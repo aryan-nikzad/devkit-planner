@@ -465,6 +465,7 @@ constexpr uint16_t LCD_TIMEOUT_OPTIONS_S[] = {5, 15, 30, 45, 60, 120};
 constexpr size_t LCD_TIMEOUT_OPTION_COUNT = 6;
 size_t lcdTimeoutIndex = 1;
 bool lcdTimeoutPickerActive = false;
+bool lcdTimeoutPickerRendering = false;
 void beginLcdPeek();
 void endLcdPeek();
 bool isAlarmState();
@@ -741,6 +742,10 @@ void renderLcd() {
 
 void setLcdRows(const String &first, const String &second) {
   if (historyPromptActive && !historyPromptRendering) return;
+  // Background clock updates may refresh the routine message while the boot
+  // picker is open. Keep those updates in RAM, but never let them replace the
+  // picker visible on the physical LCD.
+  if (lcdTimeoutPickerActive && !lcdTimeoutPickerRendering) return;
   lcdLines[0] = normalizeButtonLabels(first);
   lcdLines[1] = normalizeButtonLabels(second);
   displayDirty = true;
@@ -811,8 +816,10 @@ void serviceLcdNotice() {
 }
 
 void renderLcdTimeoutPicker() {
+  lcdTimeoutPickerRendering = true;
   setLcdRows("SCREEN TIMEOUT",
              String(LCD_TIMEOUT_OPTIONS_S[lcdTimeoutIndex]) + "S CTRL=NEXT");
+  lcdTimeoutPickerRendering = false;
 }
 
 void enableLcdTimeoutPicker() {
@@ -1683,6 +1690,7 @@ InputAction readInputAction() {
     } else if (zEdge == ButtonEdge::RELEASED) {
       lcdTimeoutPickerActive = false;
       lastUserActivityMs = now;
+      if (currentMessage.length() > 0) showMessage(currentMessage);
       Serial.println("[lcd] Screen timeout picker skipped; saved value kept.");
     }
     return InputAction::NONE;
