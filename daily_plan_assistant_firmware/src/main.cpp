@@ -135,13 +135,16 @@ void speakerApplyVolume() {
   const float dutyRatio = asinf(amplitude) / 3.14159265358979323846f;
   uint32_t duty = static_cast<uint32_t>(dutyRatio * maxDuty + 0.5f);
   if (duty > maxDuty / 2UL) duty = maxDuty / 2UL;
+  if (Config::AUDIO_REVERSED_POLARITY_TEST) duty = maxDuty - duty;
   pwmWriteDuty(Config::SPEAKER, SPEAKER_PWM_CHANNEL, duty);
 }
 
 void speakerSilence() {
-  if (speakerAttached) pwmWriteDuty(Config::SPEAKER, SPEAKER_PWM_CHANNEL, 0);
-  else digitalWrite(Config::SPEAKER, LOW);
-  digitalWrite(Config::SPEAKER_ENABLE, LOW);
+  const uint32_t idleDuty = Config::AUDIO_REVERSED_POLARITY_TEST
+      ? (1UL << Config::SPEAKER_PWM_BITS) - 1UL : 0;
+  if (speakerAttached) pwmWriteDuty(Config::SPEAKER, SPEAKER_PWM_CHANNEL, idleDuty);
+  else digitalWrite(Config::SPEAKER, Config::AUDIO_REVERSED_POLARITY_TEST ? HIGH : LOW);
+  digitalWrite(Config::SPEAKER_ENABLE, Config::AUDIO_REVERSED_POLARITY_TEST ? HIGH : LOW);
   speakerCurrentFrequency = 0;
 }
 
@@ -150,11 +153,11 @@ void speakerTone(uint16_t frequency) {
     speakerSilence();
     return;
   }
-  digitalWrite(Config::SPEAKER_ENABLE, HIGH);
+  digitalWrite(Config::SPEAKER_ENABLE, Config::AUDIO_REVERSED_POLARITY_TEST ? LOW : HIGH);
   if (!speakerAttached) {
     if (!pwmAttachPin(Config::SPEAKER, SPEAKER_PWM_CHANNEL, frequency, Config::SPEAKER_PWM_BITS)) {
       pinMode(Config::SPEAKER, OUTPUT);
-      digitalWrite(Config::SPEAKER, LOW);
+      digitalWrite(Config::SPEAKER, Config::AUDIO_REVERSED_POLARITY_TEST ? HIGH : LOW);
       Serial.println("[audio] PWM attach failed on speaker GPIO.");
       return;
     }
@@ -184,9 +187,10 @@ void speakerStop() {
   // and inject switching noise into the amplifier input.
   if (!speakerPinQuiet) {
     pinMode(Config::SPEAKER, OUTPUT);
-    digitalWrite(Config::SPEAKER, LOW);
+    digitalWrite(Config::SPEAKER, Config::AUDIO_REVERSED_POLARITY_TEST ? HIGH : LOW);
     speakerPinQuiet = true;
   }
+  digitalWrite(Config::SPEAKER_ENABLE, Config::AUDIO_REVERSED_POLARITY_TEST ? HIGH : LOW);
 }
 
 void setAudioSafeguard(bool enabled) {
@@ -5236,9 +5240,9 @@ void setup() {
 
   // Drive the amplifier AUX input LOW as early as firmware can take control.
   pinMode(Config::SPEAKER, OUTPUT);
-  digitalWrite(Config::SPEAKER, LOW);
+  digitalWrite(Config::SPEAKER, Config::AUDIO_REVERSED_POLARITY_TEST ? HIGH : LOW);
   pinMode(Config::SPEAKER_ENABLE, OUTPUT);
-  digitalWrite(Config::SPEAKER_ENABLE, LOW);
+  digitalWrite(Config::SPEAKER_ENABLE, Config::AUDIO_REVERSED_POLARITY_TEST ? HIGH : LOW);
 
   Serial.begin(115200);
   delay(150);
