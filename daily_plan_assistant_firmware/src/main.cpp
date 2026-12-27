@@ -41,7 +41,7 @@ constexpr uint8_t SPEAKER_PWM_CHANNEL = 1;
 constexpr uint8_t BACKLIGHT_PWM_CHANNEL = 2;
 bool speakerAttached = false;
 bool speakerPinQuiet = true;
-bool manualAudioPins = false;
+uint32_t amplifierShutdownAtMs = 0;
 uint8_t speakerVolumePercent = Config::SPEAKER_VOLUME_PERCENT;
 constexpr uint8_t NO_AUDIO_VOLUME_OVERRIDE = 255;
 uint8_t speakerVolumeOverridePercent = NO_AUDIO_VOLUME_OVERRIDE;
@@ -113,12 +113,19 @@ void pwmDetachPin(uint8_t pin, uint8_t channel) {
 
 void wakeLight(bool enabled) {
   const uint8_t level = enabled ? LOW : HIGH; // Both relay modules are active LOW.
-  digitalWrite(Config::RELAY_LEFT, level);
-  digitalWrite(Config::RELAY_RIGHT, level);
+  digitalWrite(Config::RELAY_LIGHT, level);
 }
 
 void setWakeRelay(uint8_t pin, bool enabled) {
   digitalWrite(pin, enabled ? LOW : HIGH); // Relay modules are active LOW.
+}
+
+void serviceAmplifierShutdown() {
+  if (amplifierShutdownAtMs != 0 &&
+      static_cast<int32_t>(millis() - amplifierShutdownAtMs) >= 0) {
+    setWakeRelay(Config::RELAY_AMP, false);
+    amplifierShutdownAtMs = 0;
+  }
 }
 
 // Apply the requested amplitude by varying PWM pulse width. The AUX input is
@@ -136,16 +143,13 @@ void speakerApplyVolume() {
   const float dutyRatio = asinf(amplitude) / 3.14159265358979323846f;
   uint32_t duty = static_cast<uint32_t>(dutyRatio * maxDuty + 0.5f);
   if (duty > maxDuty / 2UL) duty = maxDuty / 2UL;
-  if (Config::AUDIO_REVERSED_POLARITY_TEST) duty = maxDuty - duty;
   pwmWriteDuty(Config::SPEAKER, SPEAKER_PWM_CHANNEL, duty);
 }
 
 void speakerSilence() {
-  const uint32_t idleDuty = Config::AUDIO_REVERSED_POLARITY_TEST
-      ? (1UL << Config::SPEAKER_PWM_BITS) - 1UL : 0;
-  if (speakerAttached) pwmWriteDuty(Config::SPEAKER, SPEAKER_PWM_CHANNEL, idleDuty);
-  else digitalWrite(Config::SPEAKER, Config::AUDIO_REVERSED_POLARITY_TEST ? HIGH : LOW);
-  digitalWrite(Config::SPEAKER_ENABLE, Config::AUDIO_REVERSED_POLARITY_TEST ? HIGH : LOW);
+  if (speakerAttached) pwmWriteDuty(Config::SPEAKER, SPEAKER_PWM_CHANNEL, 0);
+  else digitalWrite(Config::SPEAKER, LOW);
+  amplifierShutdownAtMs = millis() + 2000;
   speakerCurrentFrequency = 0;
 }
 
@@ -154,11 +158,12 @@ void speakerTone(uint16_t frequency) {
     speakerSilence();
     return;
   }
-  digitalWrite(Config::SPEAKER_ENABLE, Config::AUDIO_REVERSED_POLARITY_TEST ? LOW : HIGH);
+  setWakeRelay(Config::RELAY_AMP, true);
+  amplifierShutdownAtMs = 0;
   if (!speakerAttached) {
     if (!pwmAttachPin(Config::SPEAKER, SPEAKER_PWM_CHANNEL, frequency, Config::SPEAKER_PWM_BITS)) {
       pinMode(Config::SPEAKER, OUTPUT);
-      digitalWrite(Config::SPEAKER, Config::AUDIO_REVERSED_POLARITY_TEST ? HIGH : LOW);
+      digitalWrite(Config::SPEAKER, LOW);
       Serial.println("[audio] PWM attach failed on speaker GPIO.");
       return;
     }
@@ -176,7 +181,6 @@ void speakerTone(uint16_t frequency) {
 }
 
 void speakerStop() {
-  if (manualAudioPins) return;
   if (speakerAttached) {
     pwmWriteDuty(Config::SPEAKER, SPEAKER_PWM_CHANNEL, 0);
     pwmDetachPin(Config::SPEAKER, SPEAKER_PWM_CHANNEL);
@@ -189,10 +193,10 @@ void speakerStop() {
   // and inject switching noise into the amplifier input.
   if (!speakerPinQuiet) {
     pinMode(Config::SPEAKER, OUTPUT);
-    digitalWrite(Config::SPEAKER, Config::AUDIO_REVERSED_POLARITY_TEST ? HIGH : LOW);
+    digitalWrite(Config::SPEAKER, LOW);
     speakerPinQuiet = true;
   }
-  digitalWrite(Config::SPEAKER_ENABLE, Config::AUDIO_REVERSED_POLARITY_TEST ? HIGH : LOW);
+  amplifierShutdownAtMs = millis() + 2000;
 }
 
 void setAudioSafeguard(bool enabled) {
@@ -3655,8 +3659,6 @@ void printUartHelp() {
   Serial.println("light sleep on|off          Enable/disable persistent Light Sleep");
   Serial.println("night guard [on|off]       Persistent 1% audio safeguard");
   Serial.println("pwm status                 Show speaker/LCD/backlight PWM state");
-  Serial.println("audio pins                 Show manual GPIO 1/9 state");
-  Serial.println("audio pins auto|on|off     Manually control GPIO 1 and GPIO 9");
   Serial.println("button feedback on|off      Enable/disable RGB button feedback (default OFF)");
   Serial.println("button feedback combo on|off Enable/disable combo colors (default OFF)");
   Serial.println("clock set YYYY-MM-DD HH:MM:SS  Set simulated local time");
@@ -4158,28 +4160,6 @@ void processUartCommand(String command) {
                   lcdBacklightPwmMode ? "PWM" : "DIRECT",
                   lcdBacklightMode == LcdBacklightMode::ON ? "ON" :
                   lcdBacklightMode == LcdBacklightMode::PWM ? "PWM" : "OFF");
-  } else if (lower == "audio pins") {
-    Serial.printf("[audio] Manual pins: %s; GPIO1=%d GPIO9=%d\n",
-                  manualAudioPins ? "ON" : "OFF", digitalRead(Config::SPEAKER),
-                  digitalRead(Config::SPEAKER_ENABLE));
-  } else if (lower == "audio pins auto") {
-    manualAudioPins = false;
-    speakerStop();
-    Serial.println("[audio] Manual pin control OFF; automatic audio control restored.");
-  } else if (lower == "audio pins on") {
-    manualAudioPins = false;
-    speakerStop();
-    manualAudioPins = true;
-    digitalWrite(Config::SPEAKER, HIGH);
-    digitalWrite(Config::SPEAKER_ENABLE, HIGH);
-    Serial.println("[audio] Manual pins ON: GPIO1=HIGH GPIO9=HIGH.");
-  } else if (lower == "audio pins off") {
-    manualAudioPins = false;
-    speakerStop();
-    manualAudioPins = true;
-    digitalWrite(Config::SPEAKER, LOW);
-    digitalWrite(Config::SPEAKER_ENABLE, LOW);
-    Serial.println("[audio] Manual pins OFF: GPIO1=LOW GPIO9=LOW.");
   } else if (lower.startsWith("audio safeguard ") || lower.startsWith("night guard ")) {
     Serial.println("Usage: night guard [on|off]");
   } else if (lower == "volume" || lower.startsWith("volume ")) {
@@ -5266,9 +5246,7 @@ void setup() {
 
   // Drive the amplifier AUX input LOW as early as firmware can take control.
   pinMode(Config::SPEAKER, OUTPUT);
-  digitalWrite(Config::SPEAKER, Config::AUDIO_REVERSED_POLARITY_TEST ? HIGH : LOW);
-  pinMode(Config::SPEAKER_ENABLE, OUTPUT);
-  digitalWrite(Config::SPEAKER_ENABLE, Config::AUDIO_REVERSED_POLARITY_TEST ? HIGH : LOW);
+  digitalWrite(Config::SPEAKER, LOW);
 
   Serial.begin(115200);
   delay(150);
@@ -5369,6 +5347,7 @@ void setup() {
 
 void loop() {
   serviceUartConsole();
+  serviceAmplifierShutdown();
   const InputAction inputAction = readInputAction();
   if (inputAction != InputAction::NONE) {
     if (uartScreenTrace) {

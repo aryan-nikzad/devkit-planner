@@ -50,15 +50,13 @@ constexpr uint8_t BUTTON_RGB_DEFAULT_Z_G = 32;
 constexpr uint8_t BUTTON_RGB_DEFAULT_Z_B = 32;
 
 // Both relays are active LOW and are driven together as redundant wake-light outputs.
-constexpr uint8_t RELAY_LEFT = 2;
-constexpr uint8_t RELAY_RIGHT = 42;
+constexpr uint8_t RELAY_AMP = 2;   // Active LOW amplifier power relay.
+constexpr uint8_t RELAY_LIGHT = 42; // Active LOW wake-light relay.
+constexpr uint8_t RELAY_LEFT = RELAY_AMP; // Compatibility alias.
+constexpr uint8_t RELAY_RIGHT = RELAY_LIGHT; // Compatibility alias.
 
 // GPIO 1 is the existing tested PWM tone output connected to the amplifier AUX input.
 constexpr uint8_t SPEAKER = 1;
-constexpr uint8_t SPEAKER_ENABLE = 9; // HIGH enables the external amplifier.
-// Hardware test switch: reverse both the speaker signal idle level and the
-// amplifier enable polarity. Leave false for the normal active-high wiring.
-constexpr bool AUDIO_REVERSED_POLARITY_TEST = false;
 constexpr uint8_t SPEAKER_PWM_BITS = 10;
 constexpr uint8_t SPEAKER_VOLUME_PERCENT = 30; // Default AUX input amplitude; adjustable from UART.
 constexpr bool AUDIO_SAFEGUARD_DEFAULT = true; // Enabled by default and persisted in Preferences.

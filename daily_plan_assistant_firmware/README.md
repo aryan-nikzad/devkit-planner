@@ -22,9 +22,8 @@ Firmware for the V4 Daily Plan Assistant on an ESP32-S3-WROOM-1-N16R8 board.
 | Button Z | 13 | No / alternate / back |
 | Button Ctrl | 14 | Modifier; Ctrl+Z undo, Ctrl+Y redo, hold 5 seconds for torch (never while Y or Z is touched) |
 | Audio / amplifier AUX | 1 | PWM tone output; amplifier input only |
-| Amplifier enable | 9 | Normally LOW when idle, HIGH while audio plays; set `AUDIO_REVERSED_POLARITY_TEST` to `true` for reversed GPIO 1 and GPIO 9 test polarity |
-| Wake relay left | 2 | Active LOW |
-| Wake relay right | 42 | Active LOW; driven at the same time as left |
+| Amplifier relay | 2 | Active LOW; enabled before audio and held for 2 seconds after the last tone |
+| Wake light relay | 42 | Active LOW |
 
 During normal operation, Y is yes/done/main and Z is no/alternate/back. Ctrl+Z requests undo and Ctrl+Y requests redo; holding Ctrl alone for 5 seconds toggles both relay outputs as a torch (blocked whenever Y or Z is also touched). Holding Y+Z+Ctrl for 3 seconds toggles no-sleep mode. If a future menu needs tab navigation, Ctrl alone acts as Tab, Y as OK/yes, and Z as Back. The persistent night guard is enabled by default and limits effective audio output to 1%.
 
