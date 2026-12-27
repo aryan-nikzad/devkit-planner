@@ -41,6 +41,7 @@ constexpr uint8_t SPEAKER_PWM_CHANNEL = 1;
 constexpr uint8_t BACKLIGHT_PWM_CHANNEL = 2;
 bool speakerAttached = false;
 bool speakerPinQuiet = true;
+bool manualAudioPins = false;
 uint8_t speakerVolumePercent = Config::SPEAKER_VOLUME_PERCENT;
 constexpr uint8_t NO_AUDIO_VOLUME_OVERRIDE = 255;
 uint8_t speakerVolumeOverridePercent = NO_AUDIO_VOLUME_OVERRIDE;
@@ -175,6 +176,7 @@ void speakerTone(uint16_t frequency) {
 }
 
 void speakerStop() {
+  if (manualAudioPins) return;
   if (speakerAttached) {
     pwmWriteDuty(Config::SPEAKER, SPEAKER_PWM_CHANNEL, 0);
     pwmDetachPin(Config::SPEAKER, SPEAKER_PWM_CHANNEL);
@@ -3653,6 +3655,8 @@ void printUartHelp() {
   Serial.println("light sleep on|off          Enable/disable persistent Light Sleep");
   Serial.println("night guard [on|off]       Persistent 1% audio safeguard");
   Serial.println("pwm status                 Show speaker/LCD/backlight PWM state");
+  Serial.println("audio pins                 Show manual GPIO 1/9 state");
+  Serial.println("audio pins auto|on|off     Manually control GPIO 1 and GPIO 9");
   Serial.println("button feedback on|off      Enable/disable RGB button feedback (default OFF)");
   Serial.println("button feedback combo on|off Enable/disable combo colors (default OFF)");
   Serial.println("clock set YYYY-MM-DD HH:MM:SS  Set simulated local time");
@@ -4154,6 +4158,28 @@ void processUartCommand(String command) {
                   lcdBacklightPwmMode ? "PWM" : "DIRECT",
                   lcdBacklightMode == LcdBacklightMode::ON ? "ON" :
                   lcdBacklightMode == LcdBacklightMode::PWM ? "PWM" : "OFF");
+  } else if (lower == "audio pins") {
+    Serial.printf("[audio] Manual pins: %s; GPIO1=%d GPIO9=%d\n",
+                  manualAudioPins ? "ON" : "OFF", digitalRead(Config::SPEAKER),
+                  digitalRead(Config::SPEAKER_ENABLE));
+  } else if (lower == "audio pins auto") {
+    manualAudioPins = false;
+    speakerStop();
+    Serial.println("[audio] Manual pin control OFF; automatic audio control restored.");
+  } else if (lower == "audio pins on") {
+    manualAudioPins = false;
+    speakerStop();
+    manualAudioPins = true;
+    digitalWrite(Config::SPEAKER, HIGH);
+    digitalWrite(Config::SPEAKER_ENABLE, HIGH);
+    Serial.println("[audio] Manual pins ON: GPIO1=HIGH GPIO9=HIGH.");
+  } else if (lower == "audio pins off") {
+    manualAudioPins = false;
+    speakerStop();
+    manualAudioPins = true;
+    digitalWrite(Config::SPEAKER, LOW);
+    digitalWrite(Config::SPEAKER_ENABLE, LOW);
+    Serial.println("[audio] Manual pins OFF: GPIO1=LOW GPIO9=LOW.");
   } else if (lower.startsWith("audio safeguard ") || lower.startsWith("night guard ")) {
     Serial.println("Usage: night guard [on|off]");
   } else if (lower == "volume" || lower.startsWith("volume ")) {
