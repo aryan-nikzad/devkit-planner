@@ -352,6 +352,7 @@ TimerMode timerMode = TimerMode::NONE;
 bool clockReady = false;
 bool wifiReady = false;
 bool wifiAutoShutdown = true; // Persisted: power Wi-Fi off after boot-time clock sync.
+bool preferencesReady = false;
 bool bootedBeforeFajr = false;
 bool wakeAlarmActive = false;
 bool startWindowCountdown = false;
@@ -379,6 +380,7 @@ uint32_t lastTimerDisplayMs = 0;
 uint32_t timerStartMs = 0;
 uint32_t timerDurationMs = 0;
 uint32_t timerLastRenderedMinute = UINT32_MAX;
+uint32_t timerLastRenderedSecond = UINT32_MAX;
 uint32_t wakeStageStartMs = 0;
 uint32_t audioPatternStartMs = 0;
 uint32_t audioPatternIndex = 0;
@@ -435,6 +437,8 @@ uint8_t lcdBacklightPercent = Config::LCD_BACKLIGHT_PERCENT;
 LcdBacklightMode lcdBacklightMode = LcdBacklightMode::ON;
 bool lcdBacklightPwmAttached = false;
 uint32_t lcdBacklightFrequency = Config::LCD_BACKLIGHT_PWM_HZ;
+uint8_t lcdBacklightPercentBeforePeek = Config::LCD_BACKLIGHT_PERCENT;
+bool lcdBacklightPeekChangedPercent = false;
 bool setLcdBacklightMode(LcdBacklightMode mode);
 uint32_t lastUserActivityMs = 0;
 bool lcdIdleOff = false;
@@ -446,6 +450,9 @@ uint32_t noSleepHoldSinceMs = 0;
 bool suppressZRelease = false;
 bool suppressYRelease = false;
 bool suppressCtrlRelease = false;
+bool noSleepChordFired = false;
+bool ctrlZChordActive = false;
+bool ctrlYChordActive = false;
 uint32_t lcdNoticeUntilMs = 0;
 String lcdNoticePrevLines[2];
 void showLcdNotice(const String &first, const String &second);
@@ -459,6 +466,7 @@ constexpr size_t LCD_TIMEOUT_OPTION_COUNT = 6;
 size_t lcdTimeoutIndex = 1;
 bool lcdTimeoutPickerActive = false;
 void beginLcdPeek();
+void endLcdPeek();
 bool isAlarmState();
 String normalizeButtonLabels(String text);
 
@@ -474,12 +482,23 @@ struct ButtonInput {
       : pin(inputPin), stablePressed(false), lastRawPressed(false), lastChangeMs(0),
         pressedSinceMs(0), longGestureFired(false) {}
 };
-ButtonInput buttonC(Config::BUTTON_C);
-ButtonInput buttonD(Config::BUTTON_D);
-ButtonInput buttonE(Config::BUTTON_E);
+ButtonInput buttonZ(Config::BUTTON_Z);
+ButtonInput buttonY(Config::BUTTON_Y);
+ButtonInput buttonCtrl(Config::BUTTON_CTRL);
+// Compatibility aliases for older state-machine references. The public
+// vocabulary is Z, Y, and Ctrl.
+ButtonInput &buttonC = buttonZ;
+ButtonInput &buttonD = buttonY;
+ButtonInput &buttonE = buttonCtrl;
 
-enum class Button : uint8_t { NONE, C, D, E };
-enum class InputAction : uint8_t { NONE, C, D, UNDO_REQUEST, REDO_REQUEST, FLASHLIGHT_TOGGLE };
+enum class Button : uint8_t {
+  NONE, Z, Y, CTRL,
+  C = Z, D = Y, E = CTRL
+};
+enum class InputAction : uint8_t {
+  NONE, Z, Y, UNDO_REQUEST, REDO_REQUEST, FLASHLIGHT_TOGGLE,
+  C = Z, D = Y
+};
 
 // The undo/redo history is deliberately volatile. Normal daily progress still
 // uses the existing Preferences checkpoint, but this history is cleared on reboot.
@@ -712,11 +731,6 @@ void renderLcd() {
   const bool passiveProgress = timerMode != TimerMode::NONE ||
                                (state == State::SLEEP_SCREEN) ||
                                (state == State::START_PROMPT && startWindowCountdown);
-  if (lcdIdleOff && !passiveProgress) {
-    setLcdBacklightMode(LcdBacklightMode::ON);
-    lcdIdleOff = false;
-    lcdPeekActive = false;
-  }
   if (!passiveProgress) lastUserActivityMs = millis();
   lcd.setCursor(0, 0);
   lcd.print(fitLcdLine(lcdLines[0]));
@@ -797,8 +811,8 @@ void serviceLcdNotice() {
 }
 
 void renderLcdTimeoutPicker() {
-  showLcdNotice("SCREEN TIMEOUT",
-                String(LCD_TIMEOUT_OPTIONS_S[lcdTimeoutIndex]) + "S CTRL=TAB Y=OK");
+  setLcdRows("SCREEN TIMEOUT",
+             String(LCD_TIMEOUT_OPTIONS_S[lcdTimeoutIndex]) + "S CTRL=NEXT");
 }
 
 void enableLcdTimeoutPicker() {
@@ -1254,7 +1268,10 @@ void saveProgress() {
   saved.state = static_cast<uint16_t>(state);
   if (!debugSessionActive) saved.lastSavedEpoch = static_cast<uint32_t>(time(nullptr));
   saved.location = static_cast<uint8_t>(locationState);
-  if (!debugSessionActive) preferences.putBytes("day", &saved, sizeof(saved));
+  if (!debugSessionActive && preferencesReady &&
+      preferences.putBytes("day", &saved, sizeof(saved)) != sizeof(saved)) {
+    Serial.println("[persist] ERROR: Could not save daily state to NVS.");
+  }
 }
 
 void stopAllAlarmOutputs();
@@ -1517,6 +1534,7 @@ void resetDailyState(int32_t dateKey) {
   timerStartMs = 0;
   timerDurationMs = 0;
   timerLastRenderedMinute = UINT32_MAX;
+  timerLastRenderedSecond = UINT32_MAX;
   locationState = Location::HOME;
   workContext = WorkContext::NORMAL_WORK;
   afterPomodoroBreak = State::WORK_START;
@@ -1549,10 +1567,26 @@ void resetDailyState(int32_t dateKey) {
 }
 
 bool loadProgress() {
+  if (!preferencesReady) return false;
   size_t size = preferences.getBytesLength("day");
   if (size != sizeof(saved)) return false;
   if (preferences.getBytes("day", &saved, sizeof(saved)) != sizeof(saved)) return false;
   if (saved.magic != Config::STATE_MAGIC || saved.version != Config::STATE_VERSION) return false;
+  if (saved.state > static_cast<uint16_t>(State::DONE_SLEEP) ||
+      saved.nextD > static_cast<uint16_t>(State::DONE_SLEEP) ||
+      saved.nextC > static_cast<uint16_t>(State::DONE_SLEEP) ||
+      saved.interruptedState > static_cast<uint16_t>(State::DONE_SLEEP) ||
+      saved.interruptedNextD > static_cast<uint16_t>(State::DONE_SLEEP) ||
+      saved.location > static_cast<uint8_t>(Location::OUTSIDE) ||
+      saved.reserved[0] > static_cast<uint8_t>(WorkContext::NORMAL_WORK) ||
+      saved.reserved[1] > static_cast<uint8_t>(State::DONE_SLEEP) ||
+      saved.reserved[2] >= 3 || saved.reserved[3] > 3 ||
+      saved.reserved[4] > static_cast<uint8_t>(State::DONE_SLEEP) ||
+      saved.prayerDone > 0x07 || saved.location > 1) {
+    Serial.println("[persist] Ignoring invalid saved state record.");
+    memset(&saved, 0, sizeof(saved));
+    return false;
+  }
   state = static_cast<State>(saved.state);
   locationState = static_cast<Location>(saved.location);
   workContext = static_cast<WorkContext>(saved.reserved[0]);
@@ -1612,11 +1646,23 @@ uint32_t cdChordStartMs = 0;
 void beginLcdPeek() {
   // Locked-screen feedback: briefly light the backlight at the dim peek level.
   if (!lcdIdleOff) return;
+  if (!lcdBacklightPeekChangedPercent) {
+    lcdBacklightPercentBeforePeek = lcdBacklightPercent;
+    lcdBacklightPeekChangedPercent = true;
+  }
   lcdBacklightPercent = Config::LCD_PEEK_BACKLIGHT_PERCENT;
   if (setLcdBacklightMode(LcdBacklightMode::PWM)) {
     lcdPeekActive = true;
     lcdPeekStartMs = millis();
   }
+}
+
+void endLcdPeek() {
+  if (lcdBacklightPeekChangedPercent) {
+    lcdBacklightPercent = lcdBacklightPercentBeforePeek;
+    lcdBacklightPeekChangedPercent = false;
+  }
+  lcdPeekActive = false;
 }
 
 InputAction readInputAction() {
@@ -1625,23 +1671,41 @@ InputAction readInputAction() {
   const ButtonEdge yEdge = updateButtonInput(buttonD, now);
   const ButtonEdge ctrlEdge = updateButtonInput(buttonE, now);
 
+  // The boot picker owns all buttons. Ctrl advances, Y commits, and Z exits
+  // without changing the saved value.
+  if (lcdTimeoutPickerActive) {
+    if (ctrlEdge == ButtonEdge::RELEASED) {
+      lcdTimeoutIndex = (lcdTimeoutIndex + 1) % LCD_TIMEOUT_OPTION_COUNT;
+      renderLcdTimeoutPicker();
+      lastUserActivityMs = now;
+    } else if (yEdge == ButtonEdge::RELEASED) {
+      commitLcdTimeout();
+    } else if (zEdge == ButtonEdge::RELEASED) {
+      lcdTimeoutPickerActive = false;
+      lastUserActivityMs = now;
+      Serial.println("[lcd] Screen timeout picker skipped; saved value kept.");
+    }
+    return InputAction::NONE;
+  }
+
   // Holding Z+Y+Ctrl together for at least three seconds toggles no-sleep mode.
   // A normal (shorter) hold can never fire it, so Ctrl+Z / Ctrl+Y undo/redo
   // chords stay untouched; the releases of the firing press are swallowed so
   // they cannot leak into history actions either.
   const bool allThreePressed = buttonC.stablePressed && buttonD.stablePressed && buttonE.stablePressed;
-  if (lcdTimeoutPickerActive) return InputAction::NONE;
   if (allThreePressed) {
     if (noSleepHoldSinceMs == 0) noSleepHoldSinceMs = now;
-    if (!suppressZRelease && !suppressYRelease && !suppressCtrlRelease &&
+    suppressZRelease = true;
+    suppressYRelease = true;
+    suppressCtrlRelease = true;
+    if (!noSleepChordFired &&
         static_cast<uint32_t>(now - noSleepHoldSinceMs) >= Config::NO_SLEEP_CHORD_HOLD_MS) {
-      suppressZRelease = zEdge != ButtonEdge::RELEASED;
-      suppressYRelease = yEdge != ButtonEdge::RELEASED;
-      suppressCtrlRelease = ctrlEdge != ButtonEdge::RELEASED;
+      noSleepChordFired = true;
       noSleepMode = !noSleepMode;
       lastUserActivityMs = now;
       if (noSleepMode) {
         if (lcdIdleOff) {
+          endLcdPeek();
           setLcdBacklightMode(LcdBacklightMode::ON);
           lcdIdleOff = false;
           lcdPeekActive = false;
@@ -1656,12 +1720,14 @@ InputAction readInputAction() {
     }
   } else {
     noSleepHoldSinceMs = 0;
-    // Once every chord finger is off the pads, later releases are intentional
-    // single gestures again.
-    if (!buttonC.stablePressed && !buttonD.stablePressed && !buttonE.stablePressed) {
+    // Keep the chord suppression through the release edges. Clear it on the
+    // following idle scan so the final chord release cannot leak as a key.
+    if (!buttonC.stablePressed && !buttonD.stablePressed && !buttonE.stablePressed &&
+        zEdge == ButtonEdge::NONE && yEdge == ButtonEdge::NONE && ctrlEdge == ButtonEdge::NONE) {
       suppressZRelease = false;
       suppressYRelease = false;
       suppressCtrlRelease = false;
+      noSleepChordFired = false;
     }
   }
 
@@ -1669,31 +1735,23 @@ InputAction readInputAction() {
                           (yEdge == ButtonEdge::RELEASED && !suppressYRelease) ||
                           (ctrlEdge == ButtonEdge::RELEASED && !suppressCtrlRelease);
 
-  // The boot-time screen-timeout picker owns the buttons until a value is
-  // chosen: Ctrl tabs through options, Y selects, Z keeps the current value.
-  if (lcdTimeoutPickerActive) {
-    if (zEdge == ButtonEdge::RELEASED && !suppressZRelease) {
-      lcdTimeoutIndex = (lcdTimeoutIndex + 1) % LCD_TIMEOUT_OPTION_COUNT;
-      renderLcdTimeoutPicker();
-      lastUserActivityMs = now;
-    } else if (yEdge == ButtonEdge::RELEASED && !suppressYRelease) {
-      commitLcdTimeout();
-    } else if (ctrlEdge == ButtonEdge::RELEASED && !suppressCtrlRelease) {
-      lcdTimeoutPickerActive = false;
-      lastUserActivityMs = now;
-      Serial.println("[lcd] Screen timeout picker skipped; saved value kept.");
-    }
-    return InputAction::NONE;
-  }
-
   if (lcdIdleOff) {
     // Dark-screen input is a lock, not a normal button mode. Consume every
     // release until the exact Ctrl,Z,Y,Ctrl,Z,Y wake pattern is completed.
     // Any press that does not complete that wake pattern only produces a
     // short dim flash so the user can glance at the screen without unlocking.
     const uint8_t expected[] = {2, 0, 1, 2, 0, 1}; // Ctrl, Z, Y, Ctrl, Z, Y.
-    const bool released = anyRelease;
+    const uint8_t releaseCount = static_cast<uint8_t>(
+        (ctrlEdge == ButtonEdge::RELEASED && !suppressCtrlRelease ? 1 : 0) +
+        (zEdge == ButtonEdge::RELEASED && !suppressZRelease ? 1 : 0) +
+        (yEdge == ButtonEdge::RELEASED && !suppressYRelease ? 1 : 0));
+    const bool released = releaseCount != 0;
     if (released) {
+      if (releaseCount > 1) {
+        lcdWakePatternIndex = 0;
+        beginLcdPeek();
+        return InputAction::NONE;
+      }
       const uint8_t actual = (ctrlEdge == ButtonEdge::RELEASED && !suppressCtrlRelease) ? 2 :
                              (zEdge == ButtonEdge::RELEASED && !suppressZRelease) ? 0 : 1;
       bool woke = false;
@@ -1701,6 +1759,7 @@ InputAction readInputAction() {
         ++lcdWakePatternIndex;
         if (lcdWakePatternIndex == sizeof(expected)) {
           lcdWakePatternIndex = 0;
+          endLcdPeek();
           setLcdBacklightMode(LcdBacklightMode::ON);
           lcdIdleOff = false;
           lcdPeekActive = false;
@@ -1719,7 +1778,8 @@ InputAction readInputAction() {
     // to the daily-plan state machine.
     const bool torchAllowed = !buttonC.stablePressed && !buttonD.stablePressed &&
                               !suppressZRelease && !suppressYRelease;
-    if (torchAllowed && buttonE.stablePressed && !buttonE.longGestureFired &&
+    if (torchAllowed && !buttonC.lastRawPressed && !buttonD.lastRawPressed &&
+        buttonE.stablePressed && !buttonE.longGestureFired &&
         static_cast<uint32_t>(now - buttonE.pressedSinceMs) >= Config::FLASHLIGHT_HOLD_MS) {
       buttonE.longGestureFired = true;
       return InputAction::FLASHLIGHT_TOGGLE;
@@ -1735,17 +1795,34 @@ InputAction readInputAction() {
   // fires while the no-sleep three-button chord is active.
   const bool torchAllowed = !buttonC.stablePressed && !buttonD.stablePressed &&
                             !suppressZRelease && !suppressYRelease;
-  if (torchAllowed && buttonE.stablePressed && !buttonE.longGestureFired &&
+  if (torchAllowed && !buttonC.lastRawPressed && !buttonD.lastRawPressed &&
+      buttonE.stablePressed && !buttonE.longGestureFired &&
       static_cast<uint32_t>(now - buttonE.pressedSinceMs) >= Config::FLASHLIGHT_HOLD_MS) {
     buttonE.longGestureFired = true;
     return InputAction::FLASHLIGHT_TOGGLE;
   }
 
-  const bool ctrlPressed = buttonE.stablePressed;
-  if (ctrlPressed && zEdge == ButtonEdge::RELEASED && !suppressZRelease) return InputAction::UNDO_REQUEST;
-  if (ctrlPressed && yEdge == ButtonEdge::RELEASED && !suppressYRelease) return InputAction::REDO_REQUEST;
-  if (!ctrlPressed && zEdge == ButtonEdge::RELEASED && !suppressZRelease) return InputAction::C;
-  if (!ctrlPressed && yEdge == ButtonEdge::RELEASED && !suppressYRelease) return InputAction::D;
+  if (buttonE.stablePressed && buttonC.stablePressed) ctrlZChordActive = true;
+  if (buttonE.stablePressed && buttonD.stablePressed) ctrlYChordActive = true;
+  if (zEdge == ButtonEdge::RELEASED && !suppressZRelease) {
+    if (ctrlZChordActive) {
+      ctrlZChordActive = false;
+      return InputAction::UNDO_REQUEST;
+    }
+    if (!buttonE.stablePressed) return InputAction::C;
+  }
+  if (yEdge == ButtonEdge::RELEASED && !suppressYRelease) {
+    if (ctrlYChordActive) {
+      ctrlYChordActive = false;
+      return InputAction::REDO_REQUEST;
+    }
+    if (!buttonE.stablePressed) return InputAction::D;
+  }
+  if (!buttonC.stablePressed && !buttonD.stablePressed && !buttonE.stablePressed &&
+      zEdge == ButtonEdge::NONE && yEdge == ButtonEdge::NONE && ctrlEdge == ButtonEdge::NONE) {
+    ctrlZChordActive = false;
+    ctrlYChordActive = false;
+  }
   (void)ctrlEdge;
 
   return InputAction::NONE;
@@ -1894,6 +1971,7 @@ void startCountdown(State timerState, uint32_t durationSeconds, const String &la
   timerStartMs = millis();
   timerDurationMs = durationSeconds * 1000UL;
   timerLastRenderedMinute = UINT32_MAX;
+  timerLastRenderedSecond = UINT32_MAX;
   saved.nextC = static_cast<uint16_t>(timerState);
   switch (timerState) {
     case State::RELAX_TIMER: saved.nextD = static_cast<uint16_t>(State::RELAX_ALARM); break;
@@ -1916,6 +1994,7 @@ void startStopwatch(State timerState, const String &label, uint16_t recommended)
   timerStartMs = millis();
   timerDurationMs = static_cast<uint32_t>(recommended) * 60UL * 1000UL;
   timerLastRenderedMinute = UINT32_MAX;
+  timerLastRenderedSecond = UINT32_MAX;
   if (timerState == State::LUNCH_COOK) saved.nextD = static_cast<uint16_t>(State::LUNCH_START_EAT);
   else if (timerState == State::LUNCH_EAT) saved.nextD = static_cast<uint16_t>(State::PRAYER_PROMPT);
   else if (timerState == State::DINNER_COOK) saved.nextD = static_cast<uint16_t>(State::DINNER_START_EAT);
@@ -2105,7 +2184,6 @@ void afterPrayerDone() {
   // Lunch is offered immediately after Dhuhr+Asr, if at least 25 minutes remain.
   tm local{};
   if (currentPrayerIndex == 1 && saved.lunchDecision == 0 && getLocalTimeSafe(local)) {
-    uint16_t minuteNow = currentMinuteOfDay(local);
     if (secondsSinceLocalMidnight(local) + Config::MEAL_RECOMMENDED_MINUTES * 60UL <= Config::WORK_CUTOFF * 60UL) {
       prompt(State::LUNCH_ASK, "DO YOU WANT TO EAT LUNCH? PRESS D FOR YES, C FOR NO",
              State::LUNCH_FOOD, State::PRAYER_PROMPT);
@@ -2841,8 +2919,6 @@ void renderTimerForState(uint32_t secondsLeft) {
 }
 
 void renderStopwatchForState(uint32_t secondsElapsed) {
-  uint32_t minutes = secondsElapsed / 60;
-  uint32_t seconds = secondsElapsed % 60;
   String label;
   if (state == State::LUNCH_COOK) label = "COOKING LUNCH";
   else if (state == State::LUNCH_EAT) label = "EATING LUNCH";
@@ -2867,7 +2943,6 @@ void afterNormalWorkPomodoro() {
 }
 
 void startAppropriateWorkBreak() {
-  tm local{};
   uint16_t breakMinutes = (saved.workSessionsDone > 0 && saved.workSessionsDone % 4 == 0)
                             ? Config::LONG_BREAK_MINUTES : Config::SHORT_BREAK_MINUTES;
   if (!workCanFit(breakMinutes + Config::POMODORO_MINUTES)) {
@@ -4678,15 +4753,17 @@ void setupHardware() {
   pinMode(Config::LCD_BACKLIGHT, OUTPUT);
   digitalWrite(Config::LCD_BACKLIGHT, LOW); // Active-LOW direct mode: backlight ON, PWM detached.
 
-  digitalWrite(Config::RELAY_LEFT, HIGH);
-  digitalWrite(Config::RELAY_RIGHT, HIGH);
   pinMode(Config::RELAY_LEFT, OUTPUT);
   pinMode(Config::RELAY_RIGHT, OUTPUT);
+  digitalWrite(Config::RELAY_LEFT, HIGH);
+  digitalWrite(Config::RELAY_RIGHT, HIGH);
   wakeLight(false);
 
-  pinMode(Config::BUTTON_C, INPUT);
-  pinMode(Config::BUTTON_D, INPUT);
-  pinMode(Config::BUTTON_E, INPUT);
+  // TTP223 outputs are actively driven HIGH when touched. Pulldowns keep a
+  // disconnected or unpowered module from creating random gestures.
+  pinMode(Config::BUTTON_C, INPUT_PULLDOWN);
+  pinMode(Config::BUTTON_D, INPUT_PULLDOWN);
+  pinMode(Config::BUTTON_E, INPUT_PULLDOWN);
 
   lcd.begin(16, 2);
   if (!pwmAttachPin(Config::LCD_CONTRAST, LCD_PWM_CHANNEL, Config::LCD_PWM_HZ, Config::LCD_PWM_BITS)) {
@@ -5068,9 +5145,14 @@ void setup() {
   delay(150);
   setupHardware();
 
-  preferences.begin("daily-plan", false);
-  wifiAutoShutdown = preferences.getBool("wifi_auto_off", true);
-  audioSafeguardEnabled = preferences.getBool("audio_guard", Config::AUDIO_SAFEGUARD_DEFAULT);
+  preferencesReady = preferences.begin("daily-plan", false);
+  if (!preferencesReady) {
+    Serial.println("[persist] ERROR: NVS unavailable; settings and progress are RAM-only.");
+  }
+  wifiAutoShutdown = preferencesReady ? preferences.getBool("wifi_auto_off", true) : true;
+  audioSafeguardEnabled = preferencesReady
+      ? preferences.getBool("audio_guard", Config::AUDIO_SAFEGUARD_DEFAULT)
+      : Config::AUDIO_SAFEGUARD_DEFAULT;
   Serial.printf("[audio] Startup night guard: %s (maximum %u%%).\n",
                 audioSafeguardEnabled ? "ON" : "OFF",
                 audioSafeguardEnabled ? Config::AUDIO_SAFEGUARD_MAX_PERCENT : 100);
@@ -5096,9 +5178,7 @@ void setup() {
   if (getLocalTimeSafe(nowLocal) && todayHasPrayer) {
     uint16_t nowMinute = currentMinuteOfDay(nowLocal);
     bootedBeforeFajr = nowMinute < todayPrayer.fajrMinute;
-    bool insideStartWindow = nowMinute + Config::START_BEFORE_FAJR >= todayPrayer.fajrMinute ||
-                             nowMinute >= todayPrayer.fajrMinute;
-    if (hasAnyProgress() && insideStartWindow) {
+    if (hasAnyProgress()) {
       recoveryState = static_cast<State>(saved.state);
       recoveryNextD = static_cast<State>(saved.nextD);
       saved.interruptedState = static_cast<uint16_t>(recoveryState);
@@ -5116,7 +5196,7 @@ void setup() {
 
   // Boot-time screen timeout picker: Ctrl tabs options, Y selects, Z keeps.
   {
-    const uint16_t savedTimeout = preferences.getUShort("lcd_idle_s", 15);
+    const uint16_t savedTimeout = preferencesReady ? preferences.getUShort("lcd_idle_s", 15) : 15;
     lcdTimeoutIndex = 1;
     for (size_t i = 0; i < LCD_TIMEOUT_OPTION_COUNT; ++i) {
       if (LCD_TIMEOUT_OPTIONS_S[i] == savedTimeout) {
@@ -5130,7 +5210,7 @@ void setup() {
 
   Serial.println("\nDaily Plan Assistant V4 firmware initialized.");
   Serial.printf("Touch buttons: Y=GPIO %u, Z=GPIO %u, Ctrl=GPIO %u (Ctrl+Z undo, Ctrl+Y redo, 5s torch)\n",
-                Config::BUTTON_C, Config::BUTTON_D, Config::BUTTON_E);
+                Config::BUTTON_Y, Config::BUTTON_Z, Config::BUTTON_CTRL);
   Serial.printf("Wake relays: GPIO %u + GPIO %u (active LOW, parallel control)\n",
                 Config::RELAY_LEFT, Config::RELAY_RIGHT);
   Serial.printf("Audio tone output: GPIO %u\n", Config::SPEAKER);

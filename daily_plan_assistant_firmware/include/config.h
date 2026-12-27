@@ -95,5 +95,5 @@ constexpr uint16_t MEAL_RECOMMENDED_MINUTES = 25;
 constexpr uint16_t WAKE_STAGE_MINUTES = 5;
 
 constexpr uint32_t STATE_MAGIC = 0x44504134; // "DPA4"
-constexpr uint16_t STATE_VERSION = 1;
+constexpr uint16_t STATE_VERSION = 2;
 }

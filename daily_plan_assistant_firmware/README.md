@@ -43,7 +43,7 @@ The LCD no longer horizontally scrolls long prompts. Each row is fitted to 16 co
 - **Wake pattern**: the lock releases only after the exact `Ctrl, Z, Y, Ctrl, Z, Y` sequence.
 - **Peek**: while locked, any button release that does not complete the wake pattern flashes the backlight at 20% PWM (36 kHz) for 5 seconds and then returns to the dark lock screen.
 - **No-sleep mode**: holding Y + Z + Ctrl together for at least 3 seconds toggles no-sleep mode, in which the backlight never auto-dims and a locked screen is re-lit immediately. The same 3-second chord toggles it off. Each toggle prints a UART message and shows a 4-second LCD notice (`NO-SLEEP ON` / `NO-SLEEP OFF`) that restores the previous screen afterwards. The three-button hold is fully suppressed: its releases never trigger undo/redo, single presses, the wake pattern, or the torch, and the torch can never fire while any other pad is touched, no matter how long the chord is held.
-- **Boot timeout picker**: at every boot, after the hardware diagnostic, the screen prompts `SCREEN TIMEOUT` with the current value. Ctrl tabs through 5, 15, 30, 45, 60, 120 seconds, Y selects and saves the value to NVS (`lcd_idle_s`), Z keeps the saved value and exits. While the picker is open the backlight stays on and the picker owns the buttons.
+- **Boot timeout picker**: at every boot, after the hardware diagnostic, the screen prompts `SCREEN TIMEOUT` with the current value. Ctrl tabs through 5, 15, 30, 45, 60, 120 seconds, Y selects and saves the value to NVS (`lcd_idle_s`), and Z keeps the saved value and exits. While the picker is open the backlight stays on and the picker owns the buttons.
 
 ## Prayer database
 
@@ -57,7 +57,7 @@ The root-level layout is intentional: it avoids the nested-path error observed w
 
 1. Copy `include/secrets.example.h` to `include/secrets.h`.
 2. Enter the Wi-Fi SSID and password in `include/secrets.h`.
-3. Keep `secrets.h` private. It is ignored by `.gitignore` and is not included in the release ZIP.
+3. This checkout intentionally tracks the test-lab `secrets.h` credentials requested for this device. Do not reuse them for personal networks. If `secrets.h` is absent, Wi-Fi is skipped and the firmware offers manual clock setup.
 
 Timezone is Iran Standard Time (UTC+03:30). NTP fallback groups include the Iran pool (0-2.ir.pool.ntp.org), Asia pool (0-2.asia.pool.ntp.org), Google, Cloudflare, Microsoft, Apple, Ubuntu and the global pool. The Iran country pool can be sparse, so the Asia group is an intentional fallback. At boot, Wi-Fi is retried three times per batch; after a failed batch, press Y to retry or Z to continue offline. NTP tries all server groups for three rounds before the same Y/Z choice appears. If no Wi-Fi credentials are configured, network setup is skipped.
 
@@ -184,9 +184,11 @@ GPIO 1 provides a PWM tone output to the amplifier AUX/line input. The default f
 
 The firmware asks at boot whether to run the hardware diagnostic. Audio plays only after the user selects Run. Relay outputs have an additional separate confirmation before they are energized.
 
+The project uses the custom `daily-plan-n16r8` PlatformIO board profile for the stated ESP32-S3-WROOM-1-N16R8 hardware. The factory application partition is 8 MiB and LittleFS occupies the remaining flash. GPIO 42 is used for the right relay, so external JTAG is unavailable while that relay wiring is attached.
+
 ## Validation
 
-The earlier firmware had passed native C++11 syntax checks against local Arduino API stubs. The expanded startup diagnostic has passed source-level checks but has not yet been compiled with the PlatformIO ESP32-S3 toolchain or tested on the physical board. Run `pio run` before flashing, then verify the three button inputs, LCD text/contrast, backlight polarity, audio attenuation, relay behavior, Wi-Fi retry prompts and NTP synchronization.
+The firmware builds with the PlatformIO ESP32-S3 toolchain and has been flashed successfully to the connected board with `pio run -t upload`. Verify the three button inputs, LCD text/contrast, backlight polarity, audio attenuation, relay behavior, Wi-Fi retry prompts and NTP synchronization on the physical hardware.
 
 ## LCD text layout
 
