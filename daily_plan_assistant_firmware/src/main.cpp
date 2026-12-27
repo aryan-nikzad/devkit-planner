@@ -40,6 +40,7 @@ constexpr uint8_t LCD_PWM_CHANNEL = 0;
 constexpr uint8_t SPEAKER_PWM_CHANNEL = 1;
 constexpr uint8_t BACKLIGHT_PWM_CHANNEL = 2;
 bool speakerAttached = false;
+bool speakerPinQuiet = true;
 uint8_t speakerVolumePercent = Config::SPEAKER_VOLUME_PERCENT;
 constexpr uint8_t NO_AUDIO_VOLUME_OVERRIDE = 255;
 uint8_t speakerVolumeOverridePercent = NO_AUDIO_VOLUME_OVERRIDE;
@@ -156,6 +157,7 @@ void speakerTone(uint16_t frequency) {
       return;
     }
     speakerAttached = true;
+    speakerPinQuiet = false;
   } else if (pwmChangeFrequencyCompat(Config::SPEAKER, SPEAKER_PWM_CHANNEL,
                                       frequency, Config::SPEAKER_PWM_BITS) == 0) {
     speakerSilence();
@@ -175,8 +177,14 @@ void speakerStop() {
   }
   speakerCurrentFrequency = 0;
   speakerVolumeOverridePercent = NO_AUDIO_VOLUME_OVERRIDE;
-  pinMode(Config::SPEAKER, OUTPUT);
-  digitalWrite(Config::SPEAKER, LOW);
+  // Startup/idle states call speakerStop() from the scheduler. Keep the quiet
+  // GPIO configuration idempotent so it does not reconfigure GPIO 1 every loop
+  // and inject switching noise into the amplifier input.
+  if (!speakerPinQuiet) {
+    pinMode(Config::SPEAKER, OUTPUT);
+    digitalWrite(Config::SPEAKER, LOW);
+    speakerPinQuiet = true;
+  }
 }
 
 void setAudioSafeguard(bool enabled) {
