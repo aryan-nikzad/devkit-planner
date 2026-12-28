@@ -87,6 +87,7 @@ void captureInterruptedStep() {
 
 // While travelling nothing rings, no step advances and nothing is overwritten.
 void setTravelMode(bool enabled) {
+  setClockOnly(false);
   const bool was = travelMode;
   travelMode = enabled;
   if (preferencesReady) preferences.putBool("travel", enabled);
@@ -432,6 +433,27 @@ void printAllTimes(int32_t key) {
                 hm(day.asrMinute).c_str(), hm(day.maghribMinute).c_str(), hm(day.ishaMinute).c_str());
 }
 
+// A whole year as plain CSV, with an empty line before and after, ready to copy.
+void sendYearCsv(int year) {
+  Serial.println();
+  Serial.println("Date,Fajr,Sunrise,Dhuhr,Asr,Maghrib,Isha");
+  for (int month = 1; month <= 12; ++month) {
+    for (int date = 1; date <= 31; ++date) {
+      char text[16];
+      snprintf(text, sizeof(text), "%04d-%02d-%02d", year, month, date);
+      int32_t key = 0;
+      PrayerDay day{};
+      if (!parseDateArgument(text, key)) continue; // e.g. 30 February
+      if (!(Config::USE_PREMADE_CSV ? prayerTimes.find(key, day) : prayerTimes.compute(key, day))) continue;
+      Serial.printf("%s,%s,%s,%s,%s,%s,%s\n", text, hm(day.fajrMinute).c_str(), hm(day.sunriseMinute).c_str(),
+                    hm(day.dhuhrMinute).c_str(), hm(day.asrMinute).c_str(), hm(day.maghribMinute).c_str(),
+                    hm(day.ishaMinute).c_str());
+    }
+    yield();
+  }
+  Serial.println();
+}
+
 // ---- Setup menu -------------------------------------------------------------
 enum class Menu : uint8_t { MAIN = 1, CITY, PICK, LATLON, METHOD, ASR, ADJUST };
 Place pendingPlace{};
@@ -631,6 +653,10 @@ bool handleFeatureCommand(const String &command, const String &lower) {
     setTravelMode(true);
   } else if (lower == "travel off") {
     setTravelMode(false);
+  } else if (lower == "clock big on" || lower == "clock big off") {
+    bigClockEnabled = lower == "clock big on";
+    if (preferencesReady) preferences.putBool("bigclock", bigClockEnabled);
+    Serial.printf("Big clock %s.\n", bigClockEnabled ? "ON" : "OFF (plain clock is used)");
   } else if (lower == "prayer files") {
     prayerTimes.listFiles();
   } else if (lower == "prayer generate") {
@@ -642,11 +668,16 @@ bool handleFeatureCommand(const String &command, const String &lower) {
   } else if (lower == "prayer delete old") {
     Serial.printf("Removed %u old pre-made CSV file(s).\n", prayerTimes.deleteOldCsv());
     if (Config::USE_PREMADE_CSV) prayerTimes.load();
+  } else if (lower == "prayer send" || lower.startsWith("prayer send ")) {
+    const long year = lower.length() > 12 ? lower.substring(12).toInt()
+                                          : (haveTime ? local.tm_year + 1900 : 0);
+    if (year >= 2020 && year <= 2099) sendYearCsv(static_cast<int>(year));
+    else Serial.println("Usage: prayer send <year 2020-2099>");
   } else if (lower.startsWith("prayer ")) {
     String argument = lower.substring(7);
     if (argument == "today" && haveTime) printAllTimes(makeDateKey(local));
     else if (parseDateArgument(argument, key)) printAllTimes(key);
-    else Serial.println("Usage: prayer YYYY-MM-DD | today | files | generate | delete old | delete generated");
+    else Serial.println("Usage: prayer YYYY-MM-DD | today | send <year> | files | generate | delete old | delete generated");
   } else {
     return false;
   }
@@ -663,8 +694,10 @@ void printFeatureHelp() {
   Serial.println("location <lat> <lon>         Use exact coordinates");
   Serial.println("place                        Show the saved place");
   Serial.println("prayer YYYY-MM-DD | today    All times for a date");
+  Serial.println("prayer send <year>           Print the whole year as CSV");
   Serial.println("prayer files | generate      Yearly files: list / rebuild");
   Serial.println("prayer delete old|generated  Remove CSV files");
+  Serial.println("clock big on|off             Big digits (experimental) or plain clock");
   Serial.println("travel on|off                No alarms while travelling");
 }
 

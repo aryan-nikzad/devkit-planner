@@ -11,6 +11,7 @@ Open the serial monitor (115200). If the screen is locked and nothing answers, k
 | `setup` | Menu: city, coordinates, method, Asr school, minute adjustments, travel |
 | `city Berlin, DE` / `location 50.11 8.68` | Choose your place (time zone and daylight saving follow automatically) |
 | `prayer 2027-03-21` / `prayer today` | All times for one date |
+| `prayer send 2027` | Print the whole year as plain CSV, to copy from the terminal |
 | `prayer files` / `prayer generate` | List / rebuild the yearly files |
 | `prayer delete old` / `prayer delete generated` | Remove CSV files |
 | `day` / `day 2027-01-05` | The day step by step, with every alarm |
@@ -23,8 +24,27 @@ Open the serial monitor (115200). If the screen is locked and nothing answers, k
 - To use pre-made CSV files again: set `Config::USE_PREMADE_CSV = true`, copy them from `prayer_csv_backup/` to `data/`, then `uploadfs` and `upload`.
 - At high latitudes twilight is limited with the angle-based rule. In polar day or night there are no times and the planner offers a manual start.
 - Regenerate the city table on a PC with `tools/make_cities.py` (city CSV columns: country,state,county,name,lat,lng).
-- On the locked screen any touch shows it at 20 % for 5 seconds; unlocking is still Ctrl, Z, Y.
+- The locked screen and clock are described below.
 - Saved in flash: today's progress, place, settings and the 10 dates. Undo/redo history stays in RAM.
+
+## Lock screen and clock
+
+Pads under the screen, left to right: **Ctrl, Z, Y**. While locked, held pads are shown as filled circles.
+
+| On the locked screen | Result |
+|---|---|
+| Hold Ctrl, add Z, add Y (keep all down) | Unlock |
+| Tap any pad | 20 % glance for 5 s, showing the current task |
+| During a glance: tap Y / Z / Ctrl | Big clock / unlock help / current task (5 s again) |
+| Hold Ctrl, tap Y once | Clock stays until the next event (only when nothing is being asked). Repeat to release |
+| Hold Ctrl, tap Y three times | Clock-only mode on or off |
+| Hold Ctrl alone 5 s | Torch |
+
+**Clock-only mode** pauses the routine: nothing rings and no step advances. The screen timeout and glance still work, there is no lock, and it ends with Ctrl+Y+Y+Y or a restart. Timers continue where they stopped (relaxation still ends by 16:20).
+
+Unlocked or in clock-only mode: hold **Z+Y** 3 s for always dim, or **all three** 3 s for always on.
+
+`clock big off` replaces the big digits with a plain clock.
 
 Firmware for the V4 Daily Plan Assistant on an ESP32-S3-WROOM-1-N16R8 board.
 
@@ -66,7 +86,7 @@ The LCD no longer horizontally scrolls long prompts. Each row is fitted to 16 co
 ## Screen lock, peek, no-sleep and timeout (V4 update)
 
 - **Idle lock**: after the selected screen timeout with no key press, the backlight turns off and the screen locks. Any accepted key press (including undo/redo and plain Y/Z presses) restarts the timeout countdown.
-- **Wake pattern**: the lock releases after `Ctrl, Z, Y`, with at most 5 seconds between taps.
+- **Wake pattern**: the lock releases when Ctrl, then Z, then Y are held together.
 - **Peek**: disabled. While locked, buttons do not turn the backlight on until the full wake pattern is completed.
 - **No-sleep mode**: holding Y + Z + Ctrl together for at least 3 seconds toggles no-sleep mode, in which the backlight never auto-dims and a locked screen is re-lit immediately. The same 3-second chord toggles it off. Each toggle prints a UART message and shows a 4-second LCD notice (`NO-SLEEP ON` / `NO-SLEEP OFF`) that restores the previous screen afterwards. The three-button hold is fully suppressed: its releases never trigger undo/redo, single presses, the wake pattern, or the torch, and the torch can never fire while any other pad is touched, no matter how long the chord is held.
 - **Boot timeout picker**: at every boot, after the hardware diagnostic, the screen prompts `SCREEN TIMEOUT` with the current value. Ctrl tabs through 5, 15, 30, 45, 60, 120 seconds, Y selects and saves the value to NVS (`lcd_idle_s`), and Z keeps the saved value and exits. While the picker is open the backlight stays on and the picker owns the buttons.
@@ -235,7 +255,7 @@ The firmware builds with the PlatformIO ESP32-S3 toolchain and has been flashed 
 
 ## LCD text layout
 
-The physical display is a fixed 16-column by 2-row HD44780. Character size cannot be enlarged through software on this module, so routine prompts are converted to short two-row labels rather than horizontally scrolled. Each row is constrained to 16 characters. The full original wording remains available through `screen` or `verbose on` in UART. Meal stopwatches show elapsed/recommended time (for example `12m/25m`), countdowns show whole minutes left, and call breaks show both the remaining time and the Y-to-end action. When the backlight is dark, all buttons are consumed by the lock screen until `Ctrl, Z, Y` is entered (see "Screen lock, peek, no-sleep and timeout").
+The physical display is a fixed 16-column by 2-row HD44780. Character size cannot be enlarged through software on this module, so routine prompts are converted to short two-row labels rather than horizontally scrolled. Each row is constrained to 16 characters. The full original wording remains available through `screen` or `verbose on` in UART. Meal stopwatches show elapsed/recommended time (for example `12m/25m`), countdowns show whole minutes left, and call breaks show both the remaining time and the Y-to-end action. When the backlight is dark, all buttons are consumed by the lock screen until the Ctrl, +Z, +Y hold is made (see "Screen lock, peek, no-sleep and timeout").
 
 ## Safe simulation session
 

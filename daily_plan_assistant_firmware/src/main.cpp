@@ -41,6 +41,17 @@ bool travelMode = false;       // No alarms, no steps; shows the time.
 uint8_t menuPage = 0;          // UART setup menu page, 0 = closed.
 uint32_t lastUartInputMs = 0;
 bool uartUsed = false;
+bool clockOnlyMode = false;    // Routine paused, the device is only a clock.
+bool persistentClock = false;  // Big clock until the next event.
+bool dimAlways = false;        // Z+Y hold: backlight stays at 20 %.
+bool dimApplied = false;
+bool dimChordFired = false;
+uint32_t dimHoldSinceMs = 0;
+uint8_t panelShown = 0;        // Clock / message / finger animation on screen.
+void endPersistentClock();
+void servicePanel();
+void loadCustomCharacters();
+String longDate(int32_t key);
 void setTravelMode(bool enabled);
 void startGateWait();
 void printDayPlan(int32_t dateKey);
@@ -773,7 +784,7 @@ String fitLcdLine(String value) {
 }
 
 bool overlayActive() {
-  return lcdTimeoutPickerActive || historyPromptActive || lcdNoticeUntilMs != 0;
+  return lcdTimeoutPickerActive || historyPromptActive || lcdNoticeUntilMs != 0 || panelShown != 0;
 }
 
 void writeLcd(const String &first, const String &second) {
@@ -786,7 +797,7 @@ void writeLcd(const String &first, const String &second) {
 void renderLcd() {
   displayDirty = false;
   if (overlayActive()) return; // The real screen returns when the overlay closes.
-  const bool passiveProgress = travelMode || timerMode != TimerMode::NONE ||
+  const bool passiveProgress = clockOnlyMode || travelMode || timerMode != TimerMode::NONE ||
                                (state == State::SLEEP_SCREEN) ||
                                (state == State::START_PROMPT && startWindowCountdown);
   if (!passiveProgress) lastUserActivityMs = millis();
@@ -803,6 +814,8 @@ void setLcdRows(const String &first, const String &second) {
 
 // Light the screen when something happens on its own and needs attention.
 void wakeScreen() {
+  endPersistentClock();
+  panelShown = 0;
   if (lcdIdleOff || lcdBacklightMode == LcdBacklightMode::OFF) {
     setLcdBacklightMode(LcdBacklightMode::ON);
     lcdIdleOff = false;
@@ -814,7 +827,9 @@ void wakeScreen() {
 
 // Close menus and notices so an alarm or a new step is never hidden.
 void dismissOverlays() {
-  if (!overlayActive()) return;
+  if (!overlayActive() && !persistentClock) return;
+  endPersistentClock();
+  panelShown = 0;
   lcdTimeoutPickerActive = false;
   historyPromptActive = false;
   historyPromptOperation = HistoryOperation::NONE;
@@ -832,6 +847,18 @@ void serviceBacklightIdle() {
     lastUserActivityMs = millis();
     return;
   }
+  if (dimAlways) {
+    if (!dimApplied || lcdBacklightMode != LcdBacklightMode::PWM) {
+      const uint8_t normal = lcdBacklightPercent;
+      lcdBacklightPercent = Config::LCD_PEEK_BACKLIGHT_PERCENT;
+      dimApplied = setLcdBacklightMode(LcdBacklightMode::PWM);
+      lcdBacklightPercent = normal;
+    }
+    lcdIdleOff = false;
+    lcdPeekActive = false;
+    return;
+  }
+  dimApplied = false;
   if (noSleepMode) {
     // Chord-enabled: keep the backlight lit regardless of idle timers.
     if (lcdIdleOff || lcdBacklightMode == LcdBacklightMode::OFF) {
@@ -848,7 +875,7 @@ void serviceBacklightIdle() {
       lcdPeekActive = false;
     }
     if (!lcdTimeoutPickerActive && lightSleepEnabled && !noSleepMode &&
-        !isAlarmState() && timerMode == TimerMode::NONE &&
+        !isAlarmState() && (timerMode == TimerMode::NONE || clockOnlyMode) &&
         !debugToneActive && !debugDididiActive && !debugRelayPulseActive && !flashlightActive &&
         !buttonC.stablePressed && !buttonD.stablePressed && !buttonE.stablePressed) {
       serviceLightSleep();
@@ -1728,6 +1755,8 @@ void updateButtonFeedback() {
   }
 }
 
+#include "lockui.inc"
+
 InputAction readInputAction() {
   const uint32_t now = millis();
   const ButtonEdge zEdge = updateButtonInput(buttonC, now);
@@ -1754,6 +1783,11 @@ InputAction readInputAction() {
     return InputAction::NONE;
   }
 
+  // Locked screen: its own gestures, no answers can leak through.
+  if (lcdIdleOff && !clockOnlyMode) return panelInput(zEdge, yEdge, ctrlEdge, now);
+
+  serviceDimChord(now);
+
   // Holding Z+Y+Ctrl together for at least three seconds toggles no-sleep mode.
   // A normal (shorter) hold can never fire it, so Ctrl+Z / Ctrl+Y undo/redo
   // chords stay untouched; the releases of the firing press are swallowed so
@@ -1769,6 +1803,8 @@ InputAction readInputAction() {
       noSleepChordFired = true;
       noSleepMode = !noSleepMode;
       lastUserActivityMs = now;
+      if (noSleepMode) dimAlways = false;
+      else setLcdBacklightMode(LcdBacklightMode::ON);
       if (noSleepMode) {
         if (lcdIdleOff) {
           endLcdPeek();
@@ -1801,59 +1837,8 @@ InputAction readInputAction() {
                           (yEdge == ButtonEdge::RELEASED && !suppressYRelease) ||
                           (ctrlEdge == ButtonEdge::RELEASED && !suppressCtrlRelease);
 
-  if (lcdIdleOff) {
-    // Dark-screen input is a lock, not a normal button mode. Consume every
-    // release until the exact Ctrl,Z,Y wake pattern is completed.
-    // Any press that does not complete that wake pattern only produces a
-    // short dim flash so the user can glance at the screen without unlocking.
-    const uint8_t expected[] = {2, 0, 1}; // Ctrl, Z, Y.
-    if (lcdWakePatternIndex != 0 && now - unlockTapMs > 5000) lcdWakePatternIndex = 0;
-    const uint8_t releaseCount = static_cast<uint8_t>(
-        (ctrlEdge == ButtonEdge::RELEASED && !suppressCtrlRelease ? 1 : 0) +
-        (zEdge == ButtonEdge::RELEASED && !suppressZRelease ? 1 : 0) +
-        (yEdge == ButtonEdge::RELEASED && !suppressYRelease ? 1 : 0));
-    const bool released = releaseCount != 0;
-    if (released) {
-      unlockTapMs = now;
-      if (releaseCount > 1) {
-        lcdWakePatternIndex = 0;
-        beginLcdPeek();
-        return InputAction::NONE;
-      }
-      const uint8_t actual = (ctrlEdge == ButtonEdge::RELEASED && !suppressCtrlRelease) ? 2 :
-                             (zEdge == ButtonEdge::RELEASED && !suppressZRelease) ? 0 : 1;
-      bool woke = false;
-      if (actual == expected[lcdWakePatternIndex]) {
-        ++lcdWakePatternIndex;
-        if (lcdWakePatternIndex == sizeof(expected)) {
-          lcdWakePatternIndex = 0;
-          endLcdPeek();
-          setLcdBacklightMode(LcdBacklightMode::ON);
-          lcdIdleOff = false;
-          lcdPeekActive = false;
-          lastUserActivityMs = now;
-          woke = true;
-        }
-      } else {
-        lcdWakePatternIndex = actual == expected[0] ? 1 : 0;
-      }
-      if (!woke) beginLcdPeek();
-    }
-
-    // Ctrl remains special while locked: a five-second hold still controls the
-    // torch, but never while the other pads are also pressed (no-sleep chord)
-    // and never after that chord already fired. Its release is never forwarded
-    // to the daily-plan state machine.
-    const bool torchAllowed = !buttonC.stablePressed && !buttonD.stablePressed &&
-                              !suppressZRelease && !suppressYRelease;
-    if (torchAllowed && !buttonC.lastRawPressed && !buttonD.lastRawPressed &&
-        buttonE.stablePressed && !buttonE.longGestureFired &&
-        static_cast<uint32_t>(now - buttonE.pressedSinceMs) >= Config::FLASHLIGHT_HOLD_MS) {
-      buttonE.longGestureFired = true;
-      return InputAction::FLASHLIGHT_TOGGLE;
-    }
-    return InputAction::NONE;
-  }
+  if (clockOnlyMode) return panelInput(zEdge, yEdge, ctrlEdge, now);
+  pads.active = false; // A gesture cannot carry over from the locked screen.
 
   // A normal key press restarts the idle screen timeout.
   if (anyRelease) lastUserActivityMs = now;
@@ -1929,6 +1914,7 @@ void updateFlashlight() {
 }
 
 void processButtonCommand(Button button) {
+  if (clockOnlyMode) return;
   if (travelMode) {
     if (button == Button::D) setTravelMode(false);
     return;
@@ -1947,7 +1933,7 @@ void processButtonCommand(Button button) {
 }
 
 void processInputAction(InputAction action) {
-  if (travelMode && (action == InputAction::UNDO_REQUEST || action == InputAction::REDO_REQUEST)) return;
+  if ((travelMode || clockOnlyMode) && (action == InputAction::UNDO_REQUEST || action == InputAction::REDO_REQUEST)) return;
   switch (action) {
     case InputAction::C:
       processButtonCommand(Button::C);
@@ -3656,7 +3642,7 @@ String stateName(State s) {
 // Use a virtual clock for time-travel tests; it never changes the saved RTC/NVS.
 // -----------------------------------------------------------------------------
 bool isAlarmState() {
-  if (travelMode) return false;
+  if (travelMode || clockOnlyMode) return false;
   return wakeAlarmActive || state == State::RELAX_ALARM || state == State::POMO_ALARM ||
          state == State::CALL_ALARM || state == State::GYM_ALARM;
 }
@@ -3751,7 +3737,6 @@ uint32_t lightSleepSeconds() {
 
 bool lightSleepSafeToEnter() {
   if (amplifierShutdownAtMs != 0 || clockResyncActive || overlayActive()) return false;
-  if (lcdWakePatternIndex != 0 && millis() - unlockTapMs <= 5000) return false; // Mid-unlock.
   if (lcdPeekActive || menuPage != 0) return false;
   // Sleeping drops the USB console, so stay awake while it is in use.
   if (uartUsed && millis() - lastUartInputMs < 10UL * 60UL * 1000UL) return false;
@@ -3761,8 +3746,8 @@ bool lightSleepSafeToEnter() {
   if (static_cast<int32_t>(millis() - lightSleepBlockedUntilMs) < 0) return false;
   if (!lightSleepEnabled || !lcdIdleOff || lcdBacklightMode != LcdBacklightMode::OFF ||
       lcdTimeoutPickerActive) return false;
-  if (noSleepMode || isAlarmState() || wakeAlarmActive || debugToneActive || debugDididiActive ||
-      debugRelayPulseActive || flashlightActive || timerMode != TimerMode::NONE) return false;
+  if (noSleepMode || dimAlways || isAlarmState() || wakeAlarmActive || debugToneActive || debugDididiActive ||
+      debugRelayPulseActive || flashlightActive || (timerMode != TimerMode::NONE && !clockOnlyMode)) return false;
   if (buttonC.stablePressed || buttonD.stablePressed || buttonE.stablePressed ||
       buttonC.lastRawPressed || buttonD.lastRawPressed || buttonE.lastRawPressed) return false;
   if (Serial.available() > 0) return false;
@@ -5026,7 +5011,7 @@ bool synchronizeNtpWithFallback() {
 
 void chooseStartScreen() {
   tm local{};
-  if (travelMode) {
+  if (travelMode || clockOnlyMode) {
     clockReady = getLocalTimeSafe(local);
     return;
   }
@@ -5142,6 +5127,7 @@ void setupHardware() {
   pinMode(Config::BUTTON_E, INPUT_PULLDOWN);
 
   lcd.begin(16, 2);
+  loadCustomCharacters();
   // Contrast is supplied by the external resistor circuit. Keep the legacy
   // PWM implementation available, but do not claim or drive this pin.
   pinMode(Config::LCD_CONTRAST, INPUT);
@@ -5559,6 +5545,7 @@ void setup() {
   if (preferencesReady) prayerTimes.begin(preferences); // Place and time zone first.
   else prayerTimes.applyTimezone();
   loadDayLog();
+  bigClockEnabled = preferencesReady ? preferences.getBool("bigclock", true) : true;
   loadDurations();
 
   // Ask immediately after hardware initialization, before potentially slow Wi-Fi/NTP retries.
@@ -5613,31 +5600,32 @@ void loop() {
     processInputAction(inputAction);
   }
 
-  if (!travelMode) {
+  if (!travelMode && !clockOnlyMode) {
   if (state == State::WAKE_ALARM) updateWakeAlarm();
   else if (state == State::RELAX_ALARM || state == State::POMO_ALARM ||
            state == State::CALL_ALARM || state == State::GYM_ALARM) runAlarmPattern();
   updateTimer();
   }
   serviceClockResync();
-  if (!travelMode) updateTimerAndClock();
+  if (!travelMode && !clockOnlyMode) updateTimerAndClock();
   serviceFeatures();
   updateFlashlight();
   serviceBacklightIdle();
   serviceMenuTimeout();
   serviceLcdNotice();
+  servicePanel();
   refreshDisplayIfNeeded();
   serviceLightSleep();
 
   // Work-over message: remain visible briefly before going to gym/library.
-  if (state == State::WORK_PRECHECK && timerMode == TimerMode::CLOCK_WAIT &&
+  if (!clockOnlyMode && state == State::WORK_PRECHECK && timerMode == TimerMode::CLOCK_WAIT &&
       scaledElapsedMs(timerStartMs) >= timerDurationMs) {
     timerMode = TimerMode::NONE;
     startGymLibrary();
   }
 
   // The relay outputs and amplifier tone output must never be left enabled while idle.
-  if (travelMode || state == State::SLEEP_SCREEN || state == State::START_PROMPT || state == State::RESUME_PROMPT) {
+  if (travelMode || clockOnlyMode || state == State::SLEEP_SCREEN || state == State::START_PROMPT || state == State::RESUME_PROMPT) {
     if (!wakeAlarmActive && !debugRelayPulseActive && !flashlightActive) {
       wakeLight(false);
       if (!debugToneActive && !debugDididiActive) speakerStop();
