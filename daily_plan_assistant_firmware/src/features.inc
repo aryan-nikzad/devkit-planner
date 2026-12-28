@@ -657,6 +657,16 @@ bool handleFeatureCommand(const String &command, const String &lower) {
     bigClockEnabled = lower == "clock big on";
     if (preferencesReady) preferences.putBool("bigclock", bigClockEnabled);
     Serial.printf("Big clock %s.\n", bigClockEnabled ? "ON" : "OFF (plain clock is used)");
+  } else if (lower == "powersave") {
+    printSleepStats();
+  } else if (lower == "powersave on" || lower == "powersave off") {
+    powerSave = lower == "powersave on";
+    if (preferencesReady) preferences.putBool("powersave", powerSave);
+    Serial.printf("Experimental power saving %s.\n", powerSave ? "ON" : "OFF");
+  } else if (lower == "sleep debug on" || lower == "sleep debug off") {
+    setSleepDebug(lower == "sleep debug on");
+  } else if (lower == "sleep log") {
+    printSleepLog();
   } else if (lower == "prayer files") {
     prayerTimes.listFiles();
   } else if (lower == "prayer generate") {
@@ -698,6 +708,9 @@ void printFeatureHelp() {
   Serial.println("prayer files | generate      Yearly files: list / rebuild");
   Serial.println("prayer delete old|generated  Remove CSV files");
   Serial.println("clock big on|off             Big digits (experimental) or plain clock");
+  Serial.println("powersave [on|off]           Experimental power saving (default ON) and sleep totals");
+  Serial.println("sleep debug on|off           Report going to sleep and waking");
+  Serial.println("sleep log                    Recent sleeps and totals");
   Serial.println("travel on|off                No alarms while travelling");
 }
 

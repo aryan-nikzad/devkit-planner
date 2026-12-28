@@ -41,6 +41,9 @@ bool travelMode = false;       // No alarms, no steps; shows the time.
 uint8_t menuPage = 0;          // UART setup menu page, 0 = closed.
 uint32_t lastUartInputMs = 0;
 bool uartUsed = false;
+bool powerSave = true;         // Experimental power saving (saved setting).
+uint32_t loopRestMs();
+bool timerBlocksSleep();
 bool clockOnlyMode = false;    // Routine paused, the device is only a clock.
 bool persistentClock = false;  // Big clock until the next event.
 bool dimAlways = false;        // Z+Y hold: backlight stays at 20 %.
@@ -799,6 +802,8 @@ void renderLcd() {
   if (overlayActive()) return; // The real screen returns when the overlay closes.
   const bool passiveProgress = clockOnlyMode || travelMode || timerMode != TimerMode::NONE ||
                                (state == State::SLEEP_SCREEN) ||
+                               state == State::WAIT_FAJR || state == State::WAIT_GATE ||
+                               state == State::FINAL_PRAYER_WAIT ||
                                (state == State::START_PROMPT && startWindowCountdown);
   if (!passiveProgress) lastUserActivityMs = millis();
   writeLcd(lcdLines[0], lcdLines[1]);
@@ -875,7 +880,7 @@ void serviceBacklightIdle() {
       lcdPeekActive = false;
     }
     if (!lcdTimeoutPickerActive && lightSleepEnabled && !noSleepMode &&
-        !isAlarmState() && (timerMode == TimerMode::NONE || clockOnlyMode) &&
+        !isAlarmState() && !timerBlocksSleep() &&
         !debugToneActive && !debugDididiActive && !debugRelayPulseActive && !flashlightActive &&
         !buttonC.stablePressed && !buttonD.stablePressed && !buttonE.stablePressed) {
       serviceLightSleep();
@@ -3717,6 +3722,8 @@ void setLightSleepEnabled(bool enabled) {
 }
 
 // Sleep at most 60 s, and never past the next scheduled event.
+#include "power.inc"
+
 uint32_t lightSleepSeconds() {
   tm local{};
   if (!getLocalTimeSafe(local)) return 60;
@@ -3739,15 +3746,16 @@ bool lightSleepSafeToEnter() {
   if (amplifierShutdownAtMs != 0 || clockResyncActive || overlayActive()) return false;
   if (lcdPeekActive || menuPage != 0) return false;
   // Sleeping drops the USB console, so stay awake while it is in use.
-  if (uartUsed && millis() - lastUartInputMs < 10UL * 60UL * 1000UL) return false;
+  // In sleep debug mode the console only holds the chip awake for 30 s.
+  if (uartUsed && millis() - lastUartInputMs < (sleepDebugActive() ? 30000UL : 10UL * 60UL * 1000UL)) return false;
 #if ARDUINO_USB_MODE && ARDUINO_USB_CDC_ON_BOOT && ESP_ARDUINO_VERSION_MAJOR >= 3
-  if (HWCDC::isPlugged()) return false; // Connected to a computer.
+  if (!sleepDebugActive() && HWCDC::isPlugged()) return false; // Connected to a computer.
 #endif
   if (static_cast<int32_t>(millis() - lightSleepBlockedUntilMs) < 0) return false;
   if (!lightSleepEnabled || !lcdIdleOff || lcdBacklightMode != LcdBacklightMode::OFF ||
       lcdTimeoutPickerActive) return false;
   if (noSleepMode || dimAlways || isAlarmState() || wakeAlarmActive || debugToneActive || debugDididiActive ||
-      debugRelayPulseActive || flashlightActive || (timerMode != TimerMode::NONE && !clockOnlyMode)) return false;
+      debugRelayPulseActive || flashlightActive || timerBlocksSleep()) return false;
   if (buttonC.stablePressed || buttonD.stablePressed || buttonE.stablePressed ||
       buttonC.lastRawPressed || buttonD.lastRawPressed || buttonE.lastRawPressed) return false;
   if (Serial.available() > 0) return false;
@@ -3771,11 +3779,20 @@ void serviceLightSleep() {
     }
     return;
   }
-  esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(lightSleepSeconds()) * 1000000ULL);
+  const uint64_t sleepUs = limitSleepToTimer(static_cast<uint64_t>(lightSleepSeconds()) * 1000000ULL);
+  esp_sleep_enable_timer_wakeup(sleepUs);
+  if (sleepDebug) {
+    char note[64];
+    snprintf(note, sizeof(note), "[sleep] entering (up to %lu s)", static_cast<unsigned long>(sleepUs / 1000000ULL));
+    sleepNote(note);
+  }
+  const uint32_t sleptFrom = millis();
   const esp_err_t result = esp_light_sleep_start();
+  const bool byTouch = esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO;
+  if (result == ESP_OK) recordSleep(millis() - sleptFrom, byTouch);
   // After a touch, stay awake long enough for the unlock taps.
   lightSleepBlockedUntilMs = millis() +
-      (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO ? 5000 : 250);
+      (byTouch ? (sleepDebug ? 20000UL : 5000UL) : (powerSave ? 30UL : 250UL));
   if (result != ESP_OK) {
     lightSleepBlockedUntilMs = millis() + 5000;
     if (!lightSleepFailureReported) {
@@ -5545,6 +5562,7 @@ void setup() {
   if (preferencesReady) prayerTimes.begin(preferences); // Place and time zone first.
   else prayerTimes.applyTimezone();
   loadDayLog();
+  powerSave = preferencesReady ? preferences.getBool("powersave", true) : true;
   bigClockEnabled = preferencesReady ? preferences.getBool("bigclock", true) : true;
   loadDurations();
 
@@ -5632,5 +5650,5 @@ void loop() {
     }
   }
 
-  delay(2); // Short scheduler yield; no routine timing is implemented with delay().
+  delay(loopRestMs()); // Short scheduler yield; no routine timing is implemented with delay().
 }

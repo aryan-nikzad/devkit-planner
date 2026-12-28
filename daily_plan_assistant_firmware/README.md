@@ -27,6 +27,17 @@ Open the serial monitor (115200). If the screen is locked and nothing answers, k
 - The locked screen and clock are described below.
 - Saved in flash: today's progress, place, settings and the 10 dates. Undo/redo history stays in RAM.
 
+## Power saving
+
+`powersave on|off` (experimental, **on** by default):
+
+- Light sleep also during work, relax, call, gym and meal timers once the screen is locked. The chip wakes when the timer ends, on a touch, and at least every 60 s.
+- Shorter awake time after each timed wake, and a slower loop while the screen is dark.
+
+Sleeping needs `light sleep on` (default). It does not happen while the screen is lit, an alarm sounds, the torch is on, a clock is kept on screen, always-on/always-dim is active, or USB is connected to a computer. Over a long timer the chip's sleep clock may drift by a few seconds.
+
+`sleep debug on` reports `entering` / `woke` on the USB console and on UART0 (the board's UART port, 115200), and lets the chip sleep while USB is connected. It turns off after 30 minutes or a restart. USB disconnects during sleep, so use `sleep log` afterwards to see what happened. `powersave` shows the share of time asleep.
+
 ## Lock screen and clock
 
 Pads under the screen, left to right: **Ctrl, Z, Y**. While locked, held pads are shown as filled circles.
