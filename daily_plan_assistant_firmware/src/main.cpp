@@ -18,6 +18,9 @@
 #include <algorithm>
 #include "config.h"
 #include "prayer_times.h"
+#include "prayer_service.h"
+#include "prayer_calc.h"
+#include "cities.h"
 
 #if __has_include("secrets.h")
   #include "secrets.h"
@@ -33,7 +36,14 @@ LiquidCrystal lcd(Config::LCD_RS, Config::LCD_EN,
                   Config::LCD_D4, Config::LCD_D5,
                   Config::LCD_D6, Config::LCD_D7);
 Preferences preferences;
-PrayerTimesStore prayerTimes;
+PrayerService prayerTimes;
+bool travelMode = false;       // No alarms, no steps; shows the time.
+uint8_t menuPage = 0;          // UART setup menu page, 0 = closed.
+uint32_t lastUartInputMs = 0;
+bool uartUsed = false;
+void setTravelMode(bool enabled);
+void startGateWait();
+void printDayPlan(int32_t dateKey);
 
 // Arduino-ESP32 2.x and 3.x LEDC compatibility.
 constexpr uint8_t LCD_PWM_CHANNEL = 0;
@@ -776,7 +786,7 @@ void writeLcd(const String &first, const String &second) {
 void renderLcd() {
   displayDirty = false;
   if (overlayActive()) return; // The real screen returns when the overlay closes.
-  const bool passiveProgress = timerMode != TimerMode::NONE ||
+  const bool passiveProgress = travelMode || timerMode != TimerMode::NONE ||
                                (state == State::SLEEP_SCREEN) ||
                                (state == State::START_PROMPT && startWindowCountdown);
   if (!passiveProgress) lastUserActivityMs = millis();
@@ -1683,10 +1693,13 @@ bool cdChordRedoFired = false;
 uint32_t cdChordStartMs = 0;
 
 void beginLcdPeek() {
-  // PWM dim peek is disabled. Locked-screen presses leave the backlight off.
+  // A touch on the locked screen shows it at 20 % for 5 s. It stays locked.
   if (!lcdIdleOff) return;
-  setLcdBacklightMode(LcdBacklightMode::OFF);
-  lcdPeekActive = false;
+  const uint8_t normal = lcdBacklightPercent;
+  lcdBacklightPercent = Config::LCD_PEEK_BACKLIGHT_PERCENT;
+  lcdPeekActive = setLcdBacklightMode(LcdBacklightMode::PWM);
+  lcdBacklightPercent = normal;
+  lcdPeekStartMs = millis();
 }
 
 void endLcdPeek() {
@@ -1916,6 +1929,10 @@ void updateFlashlight() {
 }
 
 void processButtonCommand(Button button) {
+  if (travelMode) {
+    if (button == Button::D) setTravelMode(false);
+    return;
+  }
   if (historyPromptActive) {
     resolveHistoryPrompt(button);
     return;
@@ -1930,6 +1947,7 @@ void processButtonCommand(Button button) {
 }
 
 void processInputAction(InputAction action) {
+  if (travelMode && (action == InputAction::UNDO_REQUEST || action == InputAction::REDO_REQUEST)) return;
   switch (action) {
     case InputAction::C:
       processButtonCommand(Button::C);
@@ -3638,6 +3656,7 @@ String stateName(State s) {
 // Use a virtual clock for time-travel tests; it never changes the saved RTC/NVS.
 // -----------------------------------------------------------------------------
 bool isAlarmState() {
+  if (travelMode) return false;
   return wakeAlarmActive || state == State::RELAX_ALARM || state == State::POMO_ALARM ||
          state == State::CALL_ALARM || state == State::GYM_ALARM;
 }
@@ -3733,6 +3752,12 @@ uint32_t lightSleepSeconds() {
 bool lightSleepSafeToEnter() {
   if (amplifierShutdownAtMs != 0 || clockResyncActive || overlayActive()) return false;
   if (lcdWakePatternIndex != 0 && millis() - unlockTapMs <= 5000) return false; // Mid-unlock.
+  if (lcdPeekActive || menuPage != 0) return false;
+  // Sleeping drops the USB console, so stay awake while it is in use.
+  if (uartUsed && millis() - lastUartInputMs < 10UL * 60UL * 1000UL) return false;
+#if ARDUINO_USB_MODE && ARDUINO_USB_CDC_ON_BOOT && ESP_ARDUINO_VERSION_MAJOR >= 3
+  if (HWCDC::isPlugged()) return false; // Connected to a computer.
+#endif
   if (static_cast<int32_t>(millis() - lightSleepBlockedUntilMs) < 0) return false;
   if (!lightSleepEnabled || !lcdIdleOff || lcdBacklightMode != LcdBacklightMode::OFF ||
       lcdTimeoutPickerActive) return false;
@@ -3859,7 +3884,7 @@ void printDebugStatus() {
   Serial.printf("Prayer done mask: 0x%02X | Calls: %u/%u\n", saved.prayerDone, saved.callsDone, Config::CALL_LIMIT);
   Serial.printf("Daily flags: 0x%08lX | Working date: %lu\n",
     static_cast<unsigned long>(saved.flags), static_cast<unsigned long>(saved.dateKey));
-  Serial.printf("CSV records: %u | Free heap: %lu | PSRAM free: %lu\n",
+  Serial.printf("Prayer days cached: %u | Free heap: %lu | PSRAM free: %lu\n",
     static_cast<unsigned>(prayerTimes.size()), static_cast<unsigned long>(ESP.getFreeHeap()),
     static_cast<unsigned long>(ESP.getFreePsram()));
   Serial.printf("Relays: %s | Amplifier: %s\n",
@@ -4062,14 +4087,19 @@ void jumpToNextTimeGate() {
   }
 }
 
+#include "features.inc"
+
 void processUartCommand(String command) {
   command.trim();
   if (!command.length()) return;
   String lower = command;
   lower.toLowerCase();
 
+  if (handleFeatureCommand(command, lower)) return;
+
   if (lower == "help" || lower == "?") {
     printUartHelp();
+    printFeatureHelp();
   } else if (lower == "wifi" || lower == "wifi status") {
     printWifiStatus();
   } else if (lower == "wifi on") {
@@ -4583,6 +4613,8 @@ void updateDebugDididi() {
 void serviceUartConsole() {
   while (Serial.available() > 0) {
     const char c = static_cast<char>(Serial.read());
+    lastUartInputMs = millis();
+    uartUsed = true;
 
     // ANSI/VT100 escape sequences from terminal arrow keys.
     if (uartEscapeState == 1) {
@@ -4786,7 +4818,7 @@ void restoreSavedClock() {
     tv.tv_sec = savedEpoch;
     tv.tv_usec = 0;
     settimeofday(&tv, nullptr);
-    setenv("TZ", Config::POSIX_TIMEZONE, 1);
+    setenv("TZ", prayerTimes.place().timezone, 1);
     tzset();
   }
 }
@@ -4958,7 +4990,7 @@ bool synchronizeNtpWithFallback() {
         Serial.printf("[ntp] Round %u/%u, trying %s...\n",
                       round, Config::NTP_ROUNDS_BEFORE_PROMPT, groups[i].label);
         sntp_set_sync_status(SNTP_SYNC_STATUS_RESET);
-        configTzTime(Config::POSIX_TIMEZONE, groups[i].first,
+        configTzTime(prayerTimes.place().timezone, groups[i].first,
                      groups[i].second, groups[i].third);
 
         const uint32_t started = millis();
@@ -4994,6 +5026,10 @@ bool synchronizeNtpWithFallback() {
 
 void chooseStartScreen() {
   tm local{};
+  if (travelMode) {
+    clockReady = getLocalTimeSafe(local);
+    return;
+  }
   if (!getLocalTimeSafe(local)) {
     transition(State::START_PROMPT);
     showMessage("TIME NOT SET / CHECK SETUP");
@@ -5035,7 +5071,7 @@ void serviceClockResync() {
   }
   if (!ntpStarted && WiFi.status() == WL_CONNECTED) {
     sntp_set_sync_status(SNTP_SYNC_STATUS_RESET);
-    configTzTime(Config::POSIX_TIMEZONE, Config::NTP_WORLD_1, Config::NTP_ASIA_1, Config::NTP_WORLD_ALT_3);
+    configTzTime(prayerTimes.place().timezone, Config::NTP_WORLD_1, Config::NTP_ASIA_1, Config::NTP_WORLD_ALT_3);
     ntpStarted = true;
   }
   const bool synced = ntpStarted && sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED;
@@ -5054,7 +5090,7 @@ void serviceClockResync() {
 }
 
 void initializeClockAndNetwork() {
-  setenv("TZ", Config::POSIX_TIMEZONE, 1);
+  setenv("TZ", prayerTimes.place().timezone, 1);
   tzset();
   restoreSavedClock();
 
@@ -5117,11 +5153,8 @@ void setupHardware() {
 }
 
 void setupFilesystem() {
-  if (!LittleFS.begin(false)) {
-    Serial.println("[fs] LittleFS mount failed.");
-    showMessage("FILESYSTEM ERROR / PRAYER CSV UNAVAILABLE");
-    return;
-  }
+  // Formats only if it cannot be mounted. Times are calculated even without it.
+  if (!LittleFS.begin(true)) Serial.println("[fs] LittleFS mount failed; prayer files are not saved.");
   prayerTimes.load();
 }
 
@@ -5448,6 +5481,33 @@ void runStartupSystemTest() {
   showMessage(messageBeforeTest);
 }
 
+// "Today / last on" for a moment, then record today.
+void showBootDates() {
+  tm local{};
+  if (!getLocalTimeSafe(local)) return;
+  const uint32_t today = static_cast<uint32_t>(makeDateKey(local));
+  const uint32_t before = previousDay(today);
+  recordToday();
+  if (before == 0) return;
+  setLcdRows("Today   " + dateLabel(today), "Last on " + dateLabel(before));
+  delay(2500);
+}
+
+// No answer keeps the previous choice, so an unattended restart changes nothing.
+void askTravelModeAtBoot() {
+  travelMode = preferencesReady && preferences.getBool("travel", false);
+  waitForDiagnosticButtonsReleased();
+  setLcdRows("Travel mode?", "Y=Yes Z=No");
+  Serial.println("[boot] Travel mode? Y=yes (no alarms), Z=no.");
+  const DiagnosticKey key = waitForDiagnosticKey(10000);
+  if (key == DiagnosticKey::D) setTravelMode(true);
+  else if (key == DiagnosticKey::C) {
+    travelMode = false;
+    if (preferencesReady) preferences.putBool("travel", false);
+  }
+  waitForDiagnosticButtonsReleased();
+}
+
 void setup() {
   setCpuFrequencyMhz(80); // Keep the ESP32-S3 CPU at 80 MHz.
 
@@ -5496,6 +5556,11 @@ void setup() {
                 audioSafeguardEnabled ? "ON" : "OFF",
                 audioSafeguardEnabled ? Config::AUDIO_SAFEGUARD_MAX_PERCENT : 100);
 
+  if (preferencesReady) prayerTimes.begin(preferences); // Place and time zone first.
+  else prayerTimes.applyTimezone();
+  loadDayLog();
+  loadDurations();
+
   // Ask immediately after hardware initialization, before potentially slow Wi-Fi/NTP retries.
   runStartupSystemTest();
 
@@ -5503,17 +5568,13 @@ void setup() {
   if (loaded) {
     restoreSavedClock();
     // Remember the interrupted step first; a second power cut must not replace it.
-    if (saved.state != static_cast<uint16_t>(State::RESUME_PROMPT) &&
-        saved.state != static_cast<uint16_t>(State::RESUME_STEP) &&
-        // "Start" with progress only happens after a boot without any clock.
-        !(saved.state == static_cast<uint16_t>(State::START_PROMPT) && hasAnyProgress())) {
-      saved.interruptedState = saved.state;
-      saved.interruptedNextD = saved.nextD;
-    }
+    captureInterruptedStep();
   }
   setupFilesystem();
   initializeClockAndNetwork();
 
+  showBootDates();
+  askTravelModeAtBoot();
   chooseStartScreen();
 
   // Boot-time screen timeout picker uses the value loaded before diagnostics.
@@ -5525,13 +5586,15 @@ void setup() {
   Serial.printf("Relays (active LOW): amplifier GPIO %u, light GPIO %u\n",
                 Config::RELAY_AMP, Config::RELAY_LIGHT);
   Serial.printf("Audio tone output: GPIO %u\n", Config::SPEAKER);
-  Serial.printf("Prayer dates loaded: %u\n", static_cast<unsigned>(prayerTimes.size()));
+  Serial.printf("Prayer times: %s for %s, %s\n", Config::USE_PREMADE_CSV ? "pre-made CSV" : "calculated",
+                prayerTimes.place().city, prayerTimes.place().country);
   // Apply the saved Wi-Fi policy after clock/network initialization.
   if (wifiAutoShutdown) wifiPowerOff();
   else Serial.println("[wifi] Kept enabled by saved startup policy.");
 
   Serial.println("[uart] Debug console ready at 115200 baud. Type HELP.");
   printUartHelp();
+  printFeatureHelp();
   Serial.print("> ");
 }
 
@@ -5550,12 +5613,15 @@ void loop() {
     processInputAction(inputAction);
   }
 
+  if (!travelMode) {
   if (state == State::WAKE_ALARM) updateWakeAlarm();
   else if (state == State::RELAX_ALARM || state == State::POMO_ALARM ||
            state == State::CALL_ALARM || state == State::GYM_ALARM) runAlarmPattern();
   updateTimer();
+  }
   serviceClockResync();
-  updateTimerAndClock();
+  if (!travelMode) updateTimerAndClock();
+  serviceFeatures();
   updateFlashlight();
   serviceBacklightIdle();
   serviceMenuTimeout();
@@ -5571,7 +5637,7 @@ void loop() {
   }
 
   // The relay outputs and amplifier tone output must never be left enabled while idle.
-  if (state == State::SLEEP_SCREEN || state == State::START_PROMPT || state == State::RESUME_PROMPT) {
+  if (travelMode || state == State::SLEEP_SCREEN || state == State::START_PROMPT || state == State::RESUME_PROMPT) {
     if (!wakeAlarmActive && !debugRelayPulseActive && !flashlightActive) {
       wakeLight(false);
       if (!debugToneActive && !debugDididiActive) speakerStop();

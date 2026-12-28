@@ -8,6 +8,9 @@ struct PrayerDay {
   uint16_t fajrMinute;   // minutes after midnight
   uint16_t dhuhrMinute;
   uint16_t maghribMinute;
+  uint16_t sunriseMinute; // The last three are for display; 0 = unknown.
+  uint16_t asrMinute;
+  uint16_t ishaMinute;
 };
 
 class PrayerTimesStore {

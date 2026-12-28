@@ -1,5 +1,31 @@
 # Daily Plan Assistant — ESP32-S3 Firmware
 
+## Prayer times, places and your day
+
+**Install:** build and `upload` as usual. No `uploadfs` is needed: the city list is part of the firmware and prayer files are created on the device.
+
+Open the serial monitor (115200). If the screen is locked and nothing answers, keep USB connected to the computer and press a pad once.
+
+| Command | What it does |
+|---|---|
+| `setup` | Menu: city, coordinates, method, Asr school, minute adjustments, travel |
+| `city Berlin, DE` / `location 50.11 8.68` | Choose your place (time zone and daylight saving follow automatically) |
+| `prayer 2027-03-21` / `prayer today` | All times for one date |
+| `prayer files` / `prayer generate` | List / rebuild the yearly files |
+| `prayer delete old` / `prayer delete generated` | Remove CSV files |
+| `day` / `day 2027-01-05` | The day step by step, with every alarm |
+| `times shower 15 25` | Your expected step length, used only by `day` |
+| `days` | Last 10 dates the device was used |
+| `travel on` / `travel off` | No alarms while travelling (also asked at boot; Y on the travel screen exits) |
+
+- Default place: Shahr-e Kord, method Tehran. Calculated times differ from the 2026 file by at most 1 minute.
+- Five years of files (`/gen/YYYY.csv`) are kept; they are rebuilt when missing, outdated, or the place or method changes. If the file system fails, times are calculated directly.
+- To use pre-made CSV files again: set `Config::USE_PREMADE_CSV = true`, copy them from `prayer_csv_backup/` to `data/`, then `uploadfs` and `upload`.
+- At high latitudes twilight is limited with the angle-based rule. In polar day or night there are no times and the planner offers a manual start.
+- Regenerate the city table on a PC with `tools/make_cities.py` (city CSV columns: country,state,county,name,lat,lng).
+- On the locked screen any touch shows it at 20 % for 5 seconds; unlocking is still Ctrl, Z, Y.
+- Saved in flash: today's progress, place, settings and the 10 dates. Undo/redo history stays in RAM.
+
 Firmware for the V4 Daily Plan Assistant on an ESP32-S3-WROOM-1-N16R8 board.
 
 ## Agent workflow notes

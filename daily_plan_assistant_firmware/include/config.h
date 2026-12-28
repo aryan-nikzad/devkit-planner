@@ -70,7 +70,17 @@ constexpr uint16_t DIDIDI_LONG_EVERY = 3; // Insert one long pause after every t
 constexpr uint16_t DIDIDI_LONG_PAUSE_MS = 500;
 
 // Time and locale.
-constexpr char POSIX_TIMEZONE[] = "IRST-3:30"; // Shahrekord / Iran standard time, UTC+03:30
+// Prayer times are calculated on the device. Set true to use pre-made CSV files
+// instead: copy them from prayer_csv_backup/ to data/ and run "uploadfs".
+constexpr bool USE_PREMADE_CSV = false;
+constexpr uint8_t PRAYER_YEARS_KEPT = 5; // Current year plus the next four.
+
+// Default place until you choose another one over UART.
+constexpr char DEFAULT_CITY[] = "Shahr-e Kord";
+constexpr char DEFAULT_COUNTRY[] = "IR";
+constexpr char DEFAULT_TIMEZONE[] = "<+0330>-3:30";
+constexpr double DEFAULT_LATITUDE = 32.3261;
+constexpr double DEFAULT_LONGITUDE = 50.8572;
 // Iran, Asia, and independent international NTP fallback groups.
 constexpr char NTP_IR_1[] = "0.ir.pool.ntp.org";
 constexpr char NTP_IR_2[] = "1.ir.pool.ntp.org";
@@ -107,6 +117,7 @@ constexpr uint16_t CALL_LIMIT = 2;
 constexpr uint16_t CALL_MINUTES = 25;
 constexpr uint16_t MEAL_RECOMMENDED_MINUTES = 25;
 constexpr uint16_t WAKE_STAGE_MINUTES = 5;
+constexpr uint8_t DAY_LOG_SIZE = 10; // Dates on which the device was used.
 
 constexpr uint32_t STATE_MAGIC = 0x44504134; // "DPA4"
 constexpr uint16_t STATE_VERSION = 2;
