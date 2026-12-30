@@ -42,7 +42,7 @@ void PrayerService::applyTimezone() const {
 
 void PrayerService::begin(Preferences &preferences) {
   Place stored{};
-  const bool ok = preferences.getBytesLength("place") == sizeof(stored) &&
+  const bool ok = preferences.isKey("place") && preferences.getBytesLength("place") == sizeof(stored) &&
                   preferences.getBytes("place", &stored, sizeof(stored)) == sizeof(stored) &&
                   stored.method < PrayerCalc::METHOD_COUNT && stored.timezone[0] != 0;
   if (ok) {

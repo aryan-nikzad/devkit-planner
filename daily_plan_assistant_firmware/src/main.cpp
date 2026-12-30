@@ -1755,7 +1755,7 @@ void resetDailyState(int32_t dateKey) {
 
 bool loadProgress() {
   if (!preferencesReady) return false;
-  size_t size = preferences.getBytesLength("day");
+  size_t size = preferences.isKey("day") ? preferences.getBytesLength("day") : 0;
   if (size != sizeof(saved)) return false;
   if (preferences.getBytes("day", &saved, sizeof(saved)) != sizeof(saved)) return false;
   if (saved.magic != Config::STATE_MAGIC || saved.version != Config::STATE_VERSION) return false;
@@ -4727,6 +4727,7 @@ void updateDebugDididi() {
 }
 
 void serviceUartConsole() {
+  const bool received = Serial.available() > 0;
   while (Serial.available() > 0) {
     const char c = static_cast<char>(Serial.read());
     lastUartInputMs = millis();
@@ -4831,6 +4832,7 @@ void serviceUartConsole() {
     wakeLight(false);
     Serial.println("[relay] Both relays OFF.");
   }
+  if (received) Serial.flush(); // USB serial can otherwise hold back the echo.
 }
 
 void updateTimerAndClock() {
@@ -5676,7 +5678,7 @@ void loadNewSettings() {
   speakerVolumePercent = preferences.getUChar("volume", Config::SPEAKER_VOLUME_PERCENT);
   if (speakerVolumePercent > 100) speakerVolumePercent = Config::SPEAKER_VOLUME_PERCENT;
   uint8_t order[WAKE_STEPS];
-  if (preferences.getBytes("wake_order", order, sizeof(order)) == sizeof(order) && validWakeOrder(order)) {
+  if (preferences.isKey("wake_order") && preferences.getBytes("wake_order", order, sizeof(order)) == sizeof(order) && validWakeOrder(order)) {
     memcpy(wakeOrder, order, sizeof(order));
   }
 }

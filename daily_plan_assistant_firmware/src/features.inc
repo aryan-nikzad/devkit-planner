@@ -40,7 +40,7 @@ bool parseDateArgument(const String &text, int32_t &key) {
 uint32_t dayLog[Config::DAY_LOG_SIZE] = {0};
 
 void loadDayLog() {
-  if (!preferencesReady || preferences.getBytesLength("daylog") != sizeof(dayLog) ||
+  if (!preferencesReady || !preferences.isKey("daylog") || preferences.getBytesLength("daylog") != sizeof(dayLog) ||
       preferences.getBytes("daylog", dayLog, sizeof(dayLog)) != sizeof(dayLog)) {
     memset(dayLog, 0, sizeof(dayLog));
   }
@@ -135,7 +135,7 @@ Duration durations[D_COUNT] = {{10,20},{10,15},{5,10},{10,20},{20,30},{0,25},{10
 
 void loadDurations() {
   Duration stored[D_COUNT];
-  if (preferencesReady && preferences.getBytesLength("times") == sizeof(stored) &&
+  if (preferencesReady && preferences.isKey("times") && preferences.getBytesLength("times") == sizeof(stored) &&
       preferences.getBytes("times", stored, sizeof(stored)) == sizeof(stored)) {
     memcpy(durations, stored, sizeof(durations));
   }
