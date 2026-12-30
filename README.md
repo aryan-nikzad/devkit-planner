@@ -130,3 +130,22 @@ Project code is under the [MIT License](LICENSE). Bundled third-party code keeps
 - [minimp3](https://github.com/lieff/minimp3): CC0
 
 Any music file is not covered by the MIT License; check that you have the right to share it.
+
+
+## Credits & Acknowledgements
+
+### Music & Lyrics
+- **Lyrics:** Created with assistance from OpenAI ChatGPT.
+- **Music and vocals:** Generated using Mureka AI.
+- **Attribution:** Generated with Mureka.
+
+### Development
+- **Code:** Developed with assistance from OpenAI ChatGPT and Anthropic Claude Sonnet 5.6.
+
+### City Database
+- **Dataset:** [World Cities](https://github.com/joelacus/world-cities) by Joelacus.
+- **Data:** Worldwide cities and populated places with a population threshold of 15,000.
+- **Original data sources:** GeoNames and other supplementary geographical data providers.
+- **License:** [Creative Commons Attribution 4.0 International (CC BY 4.0)](https://creativecommons.org/licenses/by/4.0/).
+
+The project uses this dataset under its applicable open-data license. All respective authors and data providers retain their applicable rights.
