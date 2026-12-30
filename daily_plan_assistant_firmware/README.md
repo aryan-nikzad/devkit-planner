@@ -78,7 +78,7 @@ Firmware for the V4 Daily Plan Assistant on an ESP32-S3-WROOM-1-N16R8 board.
 | LCD contrast | 4 | Unused; set by the external resistor |
 | Button Y / Z / Ctrl | 12 / 13 / 14 | TTP223, HIGH while touched |
 | Audio to amplifier AUX | 1 | LEDC tones, PDM for music |
-| Amplifier relay | 2 | Active LOW; on before audio, held 2 s after |
+| Amplifier relay | 2 | Active LOW; on before audio; cut at once when audio is stopped |
 | Wake light relay | 42 | Active LOW |
 
 During normal operation, Y is yes/done/main and Z is no/alternate/back. Ctrl+Z requests undo and Ctrl+Y requests redo; holding Ctrl alone for 5 seconds toggles the light relay as a torch (blocked whenever Y or Z is also touched). Holding Y+Z+Ctrl for 3 seconds toggles no-sleep mode. If a future menu needs tab navigation, Ctrl alone acts as Tab, Y as OK/yes, and Z as Back. The persistent night guard (a development aid) is disabled by default; when enabled it limits audio to 1%.
@@ -103,6 +103,7 @@ Unlock, then hold **Ctrl+Z for 5 s** (a shorter Ctrl+Z is still undo). **Ctrl** 
 | Clock | Date and time, sync now, city | `time set YYYY-MM-DD HH:MM`, `sync now`, `city <name>` |
 | Clock only | Start, screen mode, auto end | `clockonly on/off`, `clockmode dim/on/off`, `clockauto on/off` |
 | Alarms | Volume, wake order, reset order, music test, night guard | `volume`, `wake order ...`, `wake order reset`, `music play/stop`, `night guard on/off` |
+| Soft audio | Alarm rise, rise from, rise to, rise time, soft start | `rise on/off`, `rise <min> <max> <seconds>`, `softstart on/off` |
 | Day | Day ends, travel mode | `dayend islamic/00:00/fajr-2h/two-thirds`, `travel on/off` |
 | System | Self test, light sleep, power save, WiFi | `selftest`, `light sleep on/off`, `powersave on/off`, `wifi shutdown on/off` |
 
@@ -113,6 +114,10 @@ The city item lists common cities; any other city is chosen with `city` over UAR
 The Fajr alarm has five 5-minute steps: silent, light (steady), flash (1 s on / 1 s off), dididi, music. The order can be changed. Escalation only adds: flashing stays on, and a sound stays until another replaces it. A restart between Fajr and Fajr+25 min rings at the matching step if the day has not been started (the clock must be known).
 
 Work, relax, call and gym alarms ring for 5 minutes, then stop and stay on the same question.
+
+**Alarm rise** (default on) makes the morning dididi climb from 5 % to 30 % over 120 s; all three values are settable. When on, these replace the normal volume for dididi.
+
+**Soft start** (default on) slides GPIO 1 between 0 V and 1.65 V over 0.5 s before and after music. Beeps are unaffected.
 
 ## When the day ends
 
@@ -131,6 +136,8 @@ This replaces the whole LittleFS partition. Settings and progress are in NVS and
 Playback is mono PDM on GPIO 1. Between GPIO 1 and the amplifier input fit: a 1 kOhm series resistor, 10 nF from the far side of it to GND (low-pass about 16 kHz), then 1 uF in series to the AUX input. Keep the 10 kOhm pull-down on GPIO 1. If the file is missing or cannot be decoded, the alarm uses dididi.
 
 ## Reliability
+
+The amplifier is powered off before audio stops, to avoid a thump and current spike. `music` over UART shows why the board last restarted.
 
 A watchdog restarts the device after a 30 s freeze. It comes back like after a power cut ("resume your day?"). Unconfirmed time is retried 3 times (after 5, 15 and 30 min); a confirmed clock is synced once each night between 01:00 and 04:00.
 
@@ -217,8 +224,8 @@ Other available commands:
 | `backlight mode direct` / `backlight mode pwm` | Select and persist direct or PWM backlight mode |
 | `backlight on` / `backlight off` | Turn the backlight on/off using the selected mode |
 | `brightness <5..100>` | Set and save the brightness |
-| `volume 20` | Set speaker/AUX signal amplitude (0–100%) |
-| `beep 1000 250 20` | Generate a 1 kHz tone for 250 ms at 20% signal amplitude |
+| `volume 30` | Set speaker/AUX signal amplitude (0–100%) |
+| `beep 1000 250 30` | Generate a 1 kHz tone for 250 ms at 30% signal amplitude |
 | `dididi` | Play the configured DIDIDI pattern |
 | `stop` | Stop a running debug audio test |
 | `freq` / `duty` / `pwm` / `on` / `off` | Legacy contrast PWM commands retained but inactive; contrast is external |

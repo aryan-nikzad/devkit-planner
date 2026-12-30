@@ -68,6 +68,11 @@ enum ClockScreen : uint8_t { CLOCK_SCREEN_DIM = 0, CLOCK_SCREEN_FULL, CLOCK_SCRE
 uint8_t clockScreenMode = CLOCK_SCREEN_DIM;
 bool clockAutoEnd = false;
 uint8_t wakeOrder[5] = {0, 1, 2, 3, 4};
+bool softStartEnabled = true; // GPIO 1 slides between 0 V and mid-level around music.
+bool riseEnabled = true;      // Morning alarm dididi gets louder gradually.
+uint8_t riseMinPercent = 5;
+uint8_t riseMaxPercent = 30;
+uint16_t riseSeconds = 120;
 bool wakeMusicFailed = false;
 bool musicTestActive = false;
 constexpr uint32_t ROUTINE_ALARM_MS = 5UL * 60UL * 1000UL;
@@ -254,29 +259,53 @@ void releaseSpeakerTone() {
   speakerCurrentFrequency = 0;
 }
 
+// Cuts amplifier power and waits for it to die, so the level step on GPIO 1
+// when audio stops or starts is not amplified (it caused restarts).
+void cutAmplifier() {
+  amplifierShutdownAtMs = 0;
+  if (!amplifierOn) return;
+  setWakeRelay(Config::RELAY_AMP, false);
+  delay(Config::AMP_OFF_SETTLE_MS);
+}
+
+// Moves GPIO 1 between 0 V and about 1.65 V (the PDM silence level) in 0.5 s.
+void rampSpeakerLevel(bool up) {
+  if (!ledcAttach(Config::SPEAKER, Config::SOFT_RAMP_PWM_HZ, 8)) return;
+  for (int step = 0; step <= 50; ++step) {
+    ledcWrite(Config::SPEAKER, 128 * (up ? step : 50 - step) / 50);
+    delay(10);
+  }
+  ledcDetach(Config::SPEAKER);
+}
+
+void rampSpeakerUp() { rampSpeakerLevel(true); }
+
 void stopMusic() {
   musicTestActive = false;
   if (!Music::active()) return;
+  Music::setVolume(0);
+  cutAmplifier();
   Music::stop();
-  gpio_reset_pin(static_cast<gpio_num_t>(Config::SPEAKER));
+  if (softStartEnabled) rampSpeakerLevel(false);
+  else gpio_reset_pin(static_cast<gpio_num_t>(Config::SPEAKER));
   pinMode(Config::SPEAKER, OUTPUT);
   digitalWrite(Config::SPEAKER, LOW);
   speakerPinQuiet = true;
   setCpuFrequencyMhz(80);
-  scheduleAmplifierOff();
 }
 
 bool startMusic() {
+  cutAmplifier();
   releaseSpeakerTone();
   setCpuFrequencyMhz(240); // Decoding needs headroom; back to 80 MHz afterwards.
-  setWakeRelay(Config::RELAY_AMP, true);
-  amplifierShutdownAtMs = 0;
-  if (!Music::start(Config::SPEAKER, MUSIC_PATH, effectiveAudioVolumePercent())) {
+  if (!Music::start(Config::SPEAKER, MUSIC_PATH, effectiveAudioVolumePercent(),
+                    softStartEnabled ? rampSpeakerUp : nullptr)) {
     setCpuFrequencyMhz(80);
-    scheduleAmplifierOff();
     return false;
   }
   speakerPinQuiet = false;
+  delay(150); // Let the output level settle before the amplifier is powered.
+  setWakeRelay(Config::RELAY_AMP, true);
   return true;
 }
 
@@ -316,6 +345,7 @@ void speakerTone(uint16_t frequency) {
 
 void speakerStop() {
   stopMusic();
+  cutAmplifier(); // Does nothing when the amplifier is already off.
   releaseSpeakerTone();
   speakerVolumeOverridePercent = NO_AUDIO_VOLUME_OVERRIDE;
   // Startup/idle states call speakerStop() from the scheduler. Keep the quiet
@@ -326,7 +356,6 @@ void speakerStop() {
     digitalWrite(Config::SPEAKER, LOW);
     speakerPinQuiet = true;
   }
-  scheduleAmplifierOff();
 }
 
 void setAudioSafeguard(bool enabled) {
@@ -5639,11 +5668,27 @@ void loadNewSettings() {
   clockScreenMode = preferences.getUChar("clk_screen", CLOCK_SCREEN_DIM);
   if (clockScreenMode > CLOCK_SCREEN_OFF) clockScreenMode = CLOCK_SCREEN_DIM;
   clockAutoEnd = preferences.getBool("clk_auto", false);
+  softStartEnabled = preferences.getBool("soft_start", true);
+  riseEnabled = preferences.getBool("rise_on", true);
+  riseMinPercent = constrain(preferences.getUChar("rise_min", 5), 1, 100);
+  riseMaxPercent = constrain(preferences.getUChar("rise_max", 30), riseMinPercent, 100);
+  riseSeconds = constrain(preferences.getUShort("rise_sec", 120), 10, 300);
   speakerVolumePercent = preferences.getUChar("volume", Config::SPEAKER_VOLUME_PERCENT);
   if (speakerVolumePercent > 100) speakerVolumePercent = Config::SPEAKER_VOLUME_PERCENT;
   uint8_t order[WAKE_STEPS];
   if (preferences.getBytes("wake_order", order, sizeof(order)) == sizeof(order) && validWakeOrder(order)) {
     memcpy(wakeOrder, order, sizeof(order));
+  }
+}
+
+const char *resetReasonName() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON: return "power on";
+    case ESP_RST_BROWNOUT: return "BROWNOUT (supply dipped)";
+    case ESP_RST_PANIC: return "CRASH (software)";
+    case ESP_RST_TASK_WDT: case ESP_RST_INT_WDT: case ESP_RST_WDT: return "watchdog";
+    case ESP_RST_SW: return "software restart";
+    default: return "other";
   }
 }
 
@@ -5695,6 +5740,7 @@ void setup() {
   bigClockEnabled = preferencesReady ? preferences.getBool("bigclock", true) : true;
   loadDurations();
   loadNewSettings();
+  Serial.printf("[boot] Last restart: %s\n", resetReasonName());
 
   const bool loaded = loadProgress();
   if (loaded) {

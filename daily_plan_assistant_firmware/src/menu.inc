@@ -7,12 +7,14 @@ enum Item : uint8_t {
   IT_TIME, IT_SYNC, IT_CITY,
   IT_CO_START, IT_CO_SCREEN, IT_CO_AUTO,
   IT_VOLUME, IT_ORDER, IT_ORDER_RESET, IT_MUSIC, IT_GUARD,
+  IT_RISE, IT_RISE_MIN, IT_RISE_MAX, IT_RISE_TIME, IT_SOFT,
   IT_DAYEND, IT_TRAVEL,
   IT_SELFTEST, IT_LSLEEP, IT_PSAVE, IT_WIFI
 };
 struct Group { const char *name; uint8_t first; uint8_t count; };
 const Group GROUPS[] = {{"Screen", IT_TIMEOUT, 5}, {"Clock", IT_TIME, 3}, {"Clock only", IT_CO_START, 3},
-                        {"Alarms", IT_VOLUME, 5}, {"Day", IT_DAYEND, 2}, {"System", IT_SELFTEST, 4}};
+                        {"Alarms", IT_VOLUME, 5},
+                        {"Soft audio", IT_RISE, 5}, {"Day", IT_DAYEND, 2}, {"System", IT_SELFTEST, 4}};
 constexpr uint8_t GROUP_COUNT = sizeof(GROUPS) / sizeof(GROUPS[0]);
 // At most 11 characters, so "name 3/5" and "name EDIT" always fit.
 const char *const ITEM_NAMES[] = {
@@ -20,11 +22,14 @@ const char *const ITEM_NAMES[] = {
   "Date & time", "Sync now", "City",
   "Start", "Screen mode", "Auto end",
   "Volume", "Wake order", "Reset order", "Music test", "Night guard",
+  "Alarm rise", "Rise from", "Rise to", "Rise time", "Soft start",
   "Day ends", "Travel mode",
   "Self test", "Light sleep", "Power save", "WiFi"};
 
 const uint8_t BRIGHT_OPTIONS[] = {10, 20, 40, 60, 80, 100};
 const uint8_t VOLUME_OPTIONS[] = {0, 5, 10, 20, 25, 30, 40, 50, 60, 80, 100};
+const uint8_t RISE_PERCENTS[] = {1, 2, 5, 10, 15, 20, 25, 30, 40, 50, 60, 80, 100};
+const uint16_t RISE_TIMES[] = {15, 30, 60, 90, 120, 180, 240, 300};
 const char *const DAYEND_LABELS[] = {"Islamic mid.", "00:00", "Fajr -2h", "2/3 night"};
 const char *const DAYEND_NAMES[] = {"islamic", "00:00", "fajr-2h", "two-thirds"};
 const char *const CLOCKSCREEN_LABELS[] = {"Dim", "Full on", "Off"};
@@ -139,6 +144,26 @@ bool chooseListedCity(const char *name, const char *country) {
   return false;
 }
 
+// Minimum and maximum never cross: the other one follows.
+void setRise(bool enabled, int from, int to, int seconds) {
+  from = constrain(from, 1, 100);
+  to = constrain(to, from, 100);
+  seconds = constrain(seconds, 10, 300);
+  if (enabled == riseEnabled && from == riseMinPercent && to == riseMaxPercent && seconds == riseSeconds) return;
+  riseEnabled = enabled; riseMinPercent = from; riseMaxPercent = to; riseSeconds = seconds;
+  if (!preferencesReady) return;
+  preferences.putBool("rise_on", enabled);
+  preferences.putUChar("rise_min", from);
+  preferences.putUChar("rise_max", to);
+  preferences.putUShort("rise_sec", seconds);
+}
+
+void setSoftStart(bool enabled) {
+  if (enabled == softStartEnabled) return;
+  softStartEnabled = enabled;
+  if (preferencesReady) preferences.putBool("soft_start", enabled);
+}
+
 // ---- Values -----------------------------------------------------------------
 int optionCount(uint8_t item) {
   switch (item) {
@@ -148,6 +173,9 @@ int optionCount(uint8_t item) {
     case IT_DAYEND: return DAY_END_COUNT;
     case IT_CO_SCREEN: return 3;
     case IT_CITY: return sizeof(CITY_CHOICES) / sizeof(CITY_CHOICES[0]);
+    case IT_RISE_MIN: case IT_RISE_MAX: return sizeof(RISE_PERCENTS);
+    case IT_RISE_TIME: return sizeof(RISE_TIMES) / sizeof(RISE_TIMES[0]);
+    case IT_RISE: case IT_SOFT:
     case IT_BIG: case IT_DIM: case IT_LED: case IT_CO_AUTO: case IT_GUARD:
     case IT_TRAVEL: case IT_LSLEEP: case IT_PSAVE: case IT_WIFI: return 2;
     default: return 0; // An action.
@@ -168,6 +196,11 @@ int currentOption(uint8_t item) {
                                         lcdBacklightPwmMode ? savedLcdPowerPercent : 100);
     case IT_VOLUME: return nearestIndex(VOLUME_OPTIONS, sizeof(VOLUME_OPTIONS), speakerVolumePercent);
     case IT_DAYEND: return dayEndMode;
+    case IT_RISE: return riseEnabled;
+    case IT_RISE_MIN: return nearestIndex(RISE_PERCENTS, sizeof(RISE_PERCENTS), riseMinPercent);
+    case IT_RISE_MAX: return nearestIndex(RISE_PERCENTS, sizeof(RISE_PERCENTS), riseMaxPercent);
+    case IT_RISE_TIME: return nearestIndex(RISE_TIMES, sizeof(RISE_TIMES) / sizeof(RISE_TIMES[0]), riseSeconds);
+    case IT_SOFT: return softStartEnabled;
     case IT_CO_SCREEN: return clockScreenMode;
     case IT_BIG: return bigClockEnabled;
     case IT_DIM: return dimAlways;
@@ -193,6 +226,8 @@ String optionLabel(uint8_t item, int i) {
     case IT_BRIGHT: return String(BRIGHT_OPTIONS[i]) + " %";
     case IT_VOLUME: return String(VOLUME_OPTIONS[i]) + " %";
     case IT_DAYEND: return DAYEND_LABELS[i];
+    case IT_RISE_MIN: case IT_RISE_MAX: return String(RISE_PERCENTS[i]) + " %";
+    case IT_RISE_TIME: return String(RISE_TIMES[i]) + " sec";
     case IT_CO_SCREEN: return CLOCKSCREEN_LABELS[i];
     case IT_CITY: return CITY_CHOICES[i].label;
     case IT_WIFI: return i ? "Stays on" : "Auto off";
@@ -206,6 +241,15 @@ void applyOption(uint8_t item, int i) {
     case IT_BRIGHT: setBrightness(BRIGHT_OPTIONS[i]); break;
     case IT_VOLUME: setVolume(VOLUME_OPTIONS[i]); break;
     case IT_DAYEND: setDayEnd(i); break;
+    case IT_RISE: setRise(i, riseMinPercent, riseMaxPercent, riseSeconds); break;
+    case IT_RISE_MIN:
+      setRise(riseEnabled, RISE_PERCENTS[i], std::max<int>(riseMaxPercent, RISE_PERCENTS[i]), riseSeconds);
+      break;
+    case IT_RISE_MAX:
+      setRise(riseEnabled, std::min<int>(riseMinPercent, RISE_PERCENTS[i]), RISE_PERCENTS[i], riseSeconds);
+      break;
+    case IT_RISE_TIME: setRise(riseEnabled, riseMinPercent, riseMaxPercent, RISE_TIMES[i]); break;
+    case IT_SOFT: setSoftStart(i); break;
     case IT_CO_SCREEN: setClockScreen(i); break;
     case IT_CITY:
       if (i > 0 && strcmp(CITY_CHOICES[i].name, prayerTimes.place().city) != 0) {
@@ -465,6 +509,8 @@ int nameIndex(const String &value, const char *const *names, int count) {
   return -1;
 }
 
+const char *resetReasonName();
+
 bool handleSettingCommand(const String &lower) {
   if (lower == "music play") {
     if (isAlarmState() || !startMusicTest()) Serial.println("[music] Cannot play (alarm active, or /music.mp3 missing).");
@@ -477,6 +523,7 @@ bool handleSettingCommand(const String &lower) {
     Serial.printf("[music] %s: %u bytes | %s | filesystem %u of %u bytes used\n", MUSIC_PATH,
                   f ? static_cast<unsigned>(f.size()) : 0U, Music::active() ? "playing" : "idle",
                   static_cast<unsigned>(LittleFS.usedBytes()), static_cast<unsigned>(LittleFS.totalBytes()));
+    Serial.printf("[boot] Last restart: %s\n", resetReasonName());
   } else if (lower == "wake order" || lower.startsWith("wake order ")) {
     if (lower == "wake order reset") resetWakeOrder();
     else if (lower.length() > 11) {
@@ -492,6 +539,20 @@ bool handleSettingCommand(const String &lower) {
     Serial.print("Wake order:");
     for (uint8_t i = 0; i < WAKE_STEPS; ++i) Serial.printf(" %s", WAKE_NAMES[wakeOrder[i]]);
     Serial.println();
+  } else if (lower == "rise" || lower.startsWith("rise ")) {
+    int from = 0, to = 0, seconds = 0;
+    if (lower == "rise on" || lower == "rise off") {
+      setRise(lower.endsWith("on"), riseMinPercent, riseMaxPercent, riseSeconds);
+    } else if (lower.length() > 5) {
+      if (sscanf(lower.c_str() + 5, "%d %d %d", &from, &to, &seconds) == 3 && from >= 1 && to >= from &&
+          to <= 100 && seconds >= 10 && seconds <= 300) setRise(riseEnabled, from, to, seconds);
+      else Serial.println("Usage: rise on|off | rise <min%> <max%> <seconds 10..300>");
+    }
+    Serial.printf("Alarm rise: %s, %u%% to %u%% over %u s\n", riseEnabled ? "ON" : "off",
+                  riseMinPercent, riseMaxPercent, riseSeconds);
+  } else if (lower == "softstart" || lower == "softstart on" || lower == "softstart off") {
+    if (lower != "softstart") setSoftStart(lower.endsWith("on"));
+    Serial.printf("Soft start/stop: %s\n", softStartEnabled ? "ON" : "off");
   } else if (lower == "dayend" || lower.startsWith("dayend ")) {
     const int mode = nameIndex(lower.substring(7), DAYEND_NAMES, DAY_END_COUNT);
     if (lower.length() > 7 && mode >= 0) setDayEnd(mode);
@@ -546,4 +607,5 @@ void printSettingHelp() {
   Serial.println("clockonly on|off | clockmode [dim|on|off] | clockauto [on|off]");
   Serial.println("wake order [5 steps | reset]");
   Serial.println("music | music play | music stop");
+  Serial.println("rise [on|off] | rise <min%> <max%> <seconds> | softstart [on|off]");
 }

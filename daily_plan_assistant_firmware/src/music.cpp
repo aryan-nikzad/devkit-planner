@@ -86,7 +86,7 @@ void playTask(void *) {
 }
 
 namespace Music {
-bool start(uint8_t pin, const char *path, uint8_t volumePercent) {
+bool start(uint8_t pin, const char *path, uint8_t volumePercent, void (*beforeOutput)()) {
   if (running) return true;
   brokeDown = false;
   stopRequested = false;
@@ -102,6 +102,7 @@ bool start(uint8_t pin, const char *path, uint8_t volumePercent) {
   config.gpio_cfg.clk = I2S_GPIO_UNUSED;
   config.gpio_cfg.dout = static_cast<gpio_num_t>(pin);
   bool ok = i2s_new_channel(&chan, &channel, nullptr) == ESP_OK;
+  if (ok && beforeOutput) beforeOutput(); // Last moment before I2S takes the pin.
   ok = ok && i2s_channel_init_pdm_tx_mode(channel, &config) == ESP_OK;
   ok = ok && i2s_channel_enable(channel) == ESP_OK;
   running = ok;

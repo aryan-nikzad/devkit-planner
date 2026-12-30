@@ -23,14 +23,28 @@ void resetWakeOrder() {
 }
 
 // The configured "dididi" pattern, without blocking.
-struct { bool on; uint32_t nextMs; uint16_t shortPauses; } dididi = {false, 0, 0};
+struct { bool on; uint32_t nextMs; uint16_t shortPauses; bool rising; uint32_t riseStartMs; } dididi = {};
 
-void dididiReset() { dididi.on = false; dididi.nextMs = millis(); dididi.shortPauses = 0; }
+void dididiReset() {
+  dididi.on = false;
+  dididi.nextMs = millis();
+  dididi.shortPauses = 0;
+  dididi.rising = false;
+}
+
+// Volume for this tone: climbs from min to max, then stays.
+uint8_t risingVolume() {
+  if (!dididi.rising) { dididi.rising = true; dididi.riseStartMs = millis(); }
+  const uint64_t total = riseSeconds * 1000ULL;
+  const uint64_t elapsed = std::min<uint64_t>(scaledElapsedMs(dididi.riseStartMs), total);
+  return riseMinPercent + static_cast<uint8_t>((riseMaxPercent - riseMinPercent) * elapsed / total);
+}
 
 void dididiTick() {
   const uint32_t now = millis();
   if (static_cast<int32_t>(now - dididi.nextMs) < 0) return;
   if (!dididi.on) {
+    speakerVolumeOverridePercent = riseEnabled ? risingVolume() : NO_AUDIO_VOLUME_OVERRIDE;
     speakerTone(Config::DIDIDI_FREQUENCY_HZ);
     dididi.on = true;
     dididi.nextMs = now + Config::DIDIDI_TONE_MS;
@@ -140,6 +154,7 @@ void updateWakeAlarm() {
   }
 
   if (sound == WAKE_MUSIC && !wakeMusicFailed) {
+    speakerVolumeOverridePercent = NO_AUDIO_VOLUME_OVERRIDE; // Music uses the set volume.
     if (Music::failed() || (!Music::active() && !startMusic())) {
       wakeMusicFailed = true;
       stopMusic();
