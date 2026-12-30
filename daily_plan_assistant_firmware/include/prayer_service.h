@@ -23,6 +23,7 @@ public:
   bool load();
   bool find(int32_t dateKey, PrayerDay &out);
   bool compute(int32_t dateKey, PrayerDay &out) const;
+  int sunsetMinute(int32_t dateKey) const; // -1 if unknown.
   size_t size() const;
   const Place &place() const { return place_; }
   void setPlace(const Place &place, Preferences &preferences);

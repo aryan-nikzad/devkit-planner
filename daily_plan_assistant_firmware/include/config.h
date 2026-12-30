@@ -13,6 +13,7 @@ constexpr uint8_t LCD_BACKLIGHT = 5; // Active LOW: LOW = ON, HIGH = OFF
 constexpr uint8_t LCD_CONTRAST = 4;
 constexpr uint32_t LCD_PWM_HZ = 36000;
 constexpr uint8_t LCD_PWM_BITS = 10;
+constexpr uint8_t LCD_BACKLIGHT_PWM_BITS = 8; // 36 kHz from RC_FAST needs 8 bits.
 constexpr uint8_t LCD_CONTRAST_PERCENT = 60;
 constexpr uint32_t LCD_BACKLIGHT_PWM_HZ = 36000; // Above audible range to avoid amplifier whine.
 constexpr uint8_t LCD_BACKLIGHT_PERCENT = 100;
@@ -34,6 +35,7 @@ constexpr uint16_t BUTTON_CHORD_WINDOW_MS = 180;
 constexpr uint16_t BUTTON_TAP_MAX_MS = 650;
 constexpr uint16_t REDO_CHORD_HOLD_MS = 2000;
 constexpr uint16_t FLASHLIGHT_HOLD_MS = 5000;
+constexpr uint16_t FLASHLIGHT_KEEP_HOLD_MS = 10000; // Keep holding: no auto-off.
 constexpr uint16_t NO_SLEEP_CHORD_HOLD_MS = 3000; // Z+Y+Ctrl must all be held this long.
 constexpr uint32_t FLASHLIGHT_AUTO_OFF_MS = 10UL * 60UL * 1000UL;
 constexpr uint8_t HISTORY_CAPACITY = 24;

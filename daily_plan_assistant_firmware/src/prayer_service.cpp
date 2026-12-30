@@ -101,6 +101,14 @@ bool PrayerService::compute(int32_t dateKey, PrayerDay &out) const {
   return true;
 }
 
+int PrayerService::sunsetMinute(int32_t dateKey) const {
+  const int y = dateKey / 10000, m = dateKey / 100 % 100, d = dateKey % 100;
+  if (y < 2020 || y > 2099 || m < 1 || m > 12 || d < 1 || d > monthLength(y, m)) return -1;
+  PrayerCalc::Params p{place_.latitude, place_.longitude, utcOffsetHours(y, m, d),
+                       place_.method, place_.hanafiAsr != 0};
+  return PrayerCalc::calculate(y, m, d, p).sunset;
+}
+
 uint32_t PrayerService::signature() const {
   uint32_t hash = 2166136261UL; // FNV-1a over everything that changes the times.
   auto add = [&](const void *data, size_t n) {

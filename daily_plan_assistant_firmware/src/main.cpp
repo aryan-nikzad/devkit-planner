@@ -6,6 +6,9 @@
 #include <esp_sntp.h>
 #include <esp_sleep.h>
 #include <driver/gpio.h>
+#include <driver/ledc.h>
+#include <esp_task_wdt.h>
+#include <esp32-hal-periman.h>
 #include <math.h>
 #include <time.h>
 #include <sys/time.h>
@@ -21,6 +24,7 @@
 #include "prayer_service.h"
 #include "prayer_calc.h"
 #include "cities.h"
+#include "music.h"
 
 #if __has_include("secrets.h")
   #include "secrets.h"
@@ -58,6 +62,59 @@ String longDate(int32_t key);
 void setTravelMode(bool enabled);
 void startGateWait();
 void printDayPlan(int32_t dateKey);
+
+// Settings and runtime flags added on top of V4.
+enum ClockScreen : uint8_t { CLOCK_SCREEN_DIM = 0, CLOCK_SCREEN_FULL, CLOCK_SCREEN_OFF };
+uint8_t clockScreenMode = CLOCK_SCREEN_DIM;
+bool clockAutoEnd = false;
+uint8_t wakeOrder[5] = {0, 1, 2, 3, 4};
+bool wakeMusicFailed = false;
+bool musicTestActive = false;
+constexpr uint32_t ROUTINE_ALARM_MS = 5UL * 60UL * 1000UL;
+bool routineAlarmSilenced = false;
+uint32_t routineAlarmStartMs = 0;
+uint32_t sleepRoutineSinceEpoch = 0;
+bool settingsOpen = false;
+constexpr uint32_t SETTINGS_TIMEOUT_MS = 30000;
+constexpr uint16_t SETTINGS_HOLD_MS = 5000;
+constexpr uint16_t DONE_MS = 700;
+constexpr char MUSIC_PATH[] = "/music.mp3";
+uint32_t doneUntilMs = 0;  // "Done" confirmation on screen.
+bool inputLocked = false;  // Ignore pads until all are released.
+uint32_t lastTouchMs = 0;
+uint32_t settingsHoldSinceMs = 0;
+bool watchdogArmed = false;
+void openSettingsMenu();
+void closeSettingsMenu();
+void serviceSettingsMenu();
+void stopMusic();
+void onClockCorrected(time_t previous);
+bool requestClockSync();
+void wakeAlarmStart(uint32_t elapsedSeconds);
+void runStartupSystemTest();
+
+void feedWatchdog() {
+  if (watchdogArmed) esp_task_wdt_reset();
+}
+
+// Restarts a frozen device after 30 s; progress is restored as after a power cut.
+void startWatchdog() {
+  esp_task_wdt_config_t config{};
+  config.timeout_ms = 30000;
+  config.idle_core_mask = 1;
+  config.trigger_panic = true;
+  if (esp_task_wdt_reconfigure(&config) == ESP_OK && esp_task_wdt_add(nullptr) == ESP_OK) watchdogArmed = true;
+  else Serial.println("[watchdog] Could not be started.");
+}
+
+// The RGB LED is written only when its colour changes.
+void setRgb(uint8_t r, uint8_t g, uint8_t b) {
+  static uint32_t shown = UINT32_MAX;
+  const uint32_t wanted = (static_cast<uint32_t>(r) << 16) | (g << 8) | b;
+  if (wanted == shown) return;
+  shown = wanted;
+  rgbLedWrite(Config::BUTTON_RGB_LED_PIN, r, g, b);
+}
 
 // Arduino-ESP32 2.x and 3.x LEDC compatibility.
 constexpr uint8_t LCD_PWM_CHANNEL = 0;
@@ -165,6 +222,7 @@ void serviceAmplifierShutdown() {
 // Apply the requested amplitude by varying PWM pulse width. The AUX input is
 // AC-coupled; this attenuates the tone's fundamental before it reaches the amp.
 void speakerApplyVolume() {
+  Music::setVolume(effectiveAudioVolumePercent());
   if (!speakerAttached || speakerCurrentFrequency == 0) return;
   const uint32_t maxDuty = (1UL << Config::SPEAKER_PWM_BITS) - 1UL;
   const uint8_t effectiveVolume = effectiveAudioVolumePercent();
@@ -187,7 +245,49 @@ void speakerSilence() {
   speakerCurrentFrequency = 0;
 }
 
+void releaseSpeakerTone() {
+  if (speakerAttached) {
+    pwmWriteDuty(Config::SPEAKER, SPEAKER_PWM_CHANNEL, 0);
+    pwmDetachPin(Config::SPEAKER, SPEAKER_PWM_CHANNEL);
+    speakerAttached = false;
+  }
+  speakerCurrentFrequency = 0;
+}
+
+void stopMusic() {
+  musicTestActive = false;
+  if (!Music::active()) return;
+  Music::stop();
+  gpio_reset_pin(static_cast<gpio_num_t>(Config::SPEAKER));
+  pinMode(Config::SPEAKER, OUTPUT);
+  digitalWrite(Config::SPEAKER, LOW);
+  speakerPinQuiet = true;
+  setCpuFrequencyMhz(80);
+  scheduleAmplifierOff();
+}
+
+bool startMusic() {
+  releaseSpeakerTone();
+  setCpuFrequencyMhz(240); // Decoding needs headroom; back to 80 MHz afterwards.
+  setWakeRelay(Config::RELAY_AMP, true);
+  amplifierShutdownAtMs = 0;
+  if (!Music::start(Config::SPEAKER, MUSIC_PATH, effectiveAudioVolumePercent())) {
+    setCpuFrequencyMhz(80);
+    scheduleAmplifierOff();
+    return false;
+  }
+  speakerPinQuiet = false;
+  return true;
+}
+
+bool startMusicTest() {
+  if (!startMusic()) return false;
+  musicTestActive = true;
+  return true;
+}
+
 void speakerTone(uint16_t frequency) {
+  stopMusic(); // Only one sound at a time.
   if (frequency == 0 || effectiveAudioVolumePercent() == 0) {
     speakerSilence();
     return;
@@ -215,12 +315,8 @@ void speakerTone(uint16_t frequency) {
 }
 
 void speakerStop() {
-  if (speakerAttached) {
-    pwmWriteDuty(Config::SPEAKER, SPEAKER_PWM_CHANNEL, 0);
-    pwmDetachPin(Config::SPEAKER, SPEAKER_PWM_CHANNEL);
-    speakerAttached = false;
-  }
-  speakerCurrentFrequency = 0;
+  stopMusic();
+  releaseSpeakerTone();
   speakerVolumeOverridePercent = NO_AUDIO_VOLUME_OVERRIDE;
   // Startup/idle states call speakerStop() from the scheduler. Keep the quiet
   // GPIO configuration idempotent so it does not reconfigure GPIO 1 every loop
@@ -511,14 +607,9 @@ bool clockResyncActive = false;
 bool clockVerified = false;                 // True after NTP or a manual confirmation.
 void showLcdNotice(const String &first, const String &second);
 void serviceLcdNotice();
-void renderLcdTimeoutPicker();
-void commitLcdTimeout();
-void enableLcdTimeoutPicker();
 uint32_t lcdIdleTimeoutMs = 15000; // Live idle timeout; boot picker may change it.
 constexpr uint16_t LCD_TIMEOUT_OPTIONS_S[] = {5, 15, 30, 45, 60, 120};
 constexpr size_t LCD_TIMEOUT_OPTION_COUNT = 6;
-size_t lcdTimeoutIndex = 1;
-bool lcdTimeoutPickerActive = false;
 bool buttonFeedbackEnabled = true;
 bool buttonFeedbackComboEnabled = false;
 uint8_t savedLcdPowerPercent = Config::LCD_BACKLIGHT_DEFAULT_PERCENT;
@@ -527,6 +618,8 @@ bool lightSleepFailureReported = false;
 void beginLcdPeek();
 void endLcdPeek();
 void serviceLightSleep();
+bool litSleepAllowed();
+void keepBacklightAwake();
 void updateButtonFeedback();
 bool isAlarmState();
 
@@ -621,6 +714,7 @@ HistoryOperation historyPromptOperation = HistoryOperation::NONE;
 bool historyPromptActive = false;
 bool flashlightActive = false;
 uint32_t flashlightStartedMs = 0;
+bool flashlightKeepOn = false; // Ctrl held 10 s: no auto-off.
 
 // -----------------------------------------------------------------------------
 // Time helpers
@@ -676,9 +770,11 @@ uint16_t currentMinuteOfDay(const tm &value) {
   return static_cast<uint16_t>(value.tm_hour * 60 + value.tm_min);
 }
 
+#include "day.inc"
+
 bool todayIsGymDay() {
   tm local{};
-  return getLocalTimeSafe(local) && isGymDay(local);
+  return getLocalTimeSafe(local) && isGymDay(routineDate(local));
 }
 
 bool isFlowBState(State s) {
@@ -726,16 +822,16 @@ bool isGymDay(const tm &value) {
 String selectedActivity() {
   tm local{};
   if (!getLocalTimeSafe(local)) return "GYM / LIBRARY";
-  return isGymDay(local) ? "GYM" : "LIBRARY";
+  return isGymDay(routineDate(local)) ? "GYM" : "LIBRARY";
 }
 
 bool getTodayPrayerDay(PrayerDay &day) {
   tm local{};
   if (!getLocalTimeSafe(local)) return false;
-  return prayerTimes.find(makeDateKey(local), day);
+  return prayerFor(workingDateKey(local), day);
 }
 
-bool prayerArrived(uint8_t index, const PrayerDay &day, uint16_t minuteNow) {
+bool prayerArrived(uint8_t index, const PrayerDay &day, int32_t minuteNow) {
   uint16_t at = index == 0 ? day.fajrMinute : (index == 1 ? day.dhuhrMinute : day.maghribMinute);
   return minuteNow >= at;
 }
@@ -759,8 +855,8 @@ String prayerMessage(uint8_t index) {
 bool hasPendingArrivedPrayer() {
   PrayerDay day{};
   tm local{};
-  if (!getLocalTimeSafe(local) || !prayerTimes.find(makeDateKey(local), day)) return false;
-  uint16_t minuteNow = currentMinuteOfDay(local);
+  if (!getLocalTimeSafe(local) || !prayerFor(workingDateKey(local), day)) return false;
+  const int32_t minuteNow = routineMinute(local);
   for (uint8_t i = 0; i < 3; ++i) {
     if (!(saved.prayerDone & (1U << i)) && prayerArrived(i, day, minuteNow)) return true;
   }
@@ -770,9 +866,8 @@ bool hasPendingArrivedPrayer() {
 bool workCanFit(uint16_t minutesNeeded) {
   tm local{};
   if (!getLocalTimeSafe(local)) return false;
-  uint32_t nowSeconds = secondsSinceLocalMidnight(local);
-  return nowSeconds + static_cast<uint32_t>(minutesNeeded) * 60UL <=
-         static_cast<uint32_t>(Config::WORK_CUTOFF) * 60UL;
+  return routineSeconds(local) + static_cast<int32_t>(minutesNeeded) * 60L <=
+         static_cast<int32_t>(Config::WORK_CUTOFF) * 60L;
 }
 
 // -----------------------------------------------------------------------------
@@ -787,7 +882,7 @@ String fitLcdLine(String value) {
 }
 
 bool overlayActive() {
-  return lcdTimeoutPickerActive || historyPromptActive || lcdNoticeUntilMs != 0 || panelShown != 0;
+  return settingsOpen || doneUntilMs != 0 || historyPromptActive || lcdNoticeUntilMs != 0 || panelShown != 0;
 }
 
 void writeLcd(const String &first, const String &second) {
@@ -835,7 +930,9 @@ void dismissOverlays() {
   if (!overlayActive() && !persistentClock) return;
   endPersistentClock();
   panelShown = 0;
-  lcdTimeoutPickerActive = false;
+  settingsOpen = false;
+  if (musicTestActive) stopMusic();
+  doneUntilMs = 0;
   historyPromptActive = false;
   historyPromptOperation = HistoryOperation::NONE;
   lcdNoticeUntilMs = 0;
@@ -852,7 +949,25 @@ void serviceBacklightIdle() {
     lastUserActivityMs = millis();
     return;
   }
-  if (dimAlways) {
+  if (settingsOpen) {
+    if (lcdIdleOff || dimApplied || lcdBacklightMode == LcdBacklightMode::OFF) {
+      setLcdBacklightMode(LcdBacklightMode::ON);
+      lcdIdleOff = false;
+      dimApplied = false;
+    }
+    lastUserActivityMs = millis();
+    return;
+  }
+  if (clockOnlyMode && clockScreenMode == CLOCK_SCREEN_FULL) {
+    if (dimApplied || lcdIdleOff || lcdBacklightMode == LcdBacklightMode::OFF) {
+      setLcdBacklightMode(LcdBacklightMode::ON);
+      dimApplied = false;
+    }
+    lcdIdleOff = false;
+    lcdPeekActive = false;
+    return;
+  }
+  if (dimAlways || (clockOnlyMode && clockScreenMode == CLOCK_SCREEN_DIM)) {
     if (!dimApplied || lcdBacklightMode != LcdBacklightMode::PWM) {
       const uint8_t normal = lcdBacklightPercent;
       lcdBacklightPercent = Config::LCD_PEEK_BACKLIGHT_PERCENT;
@@ -863,6 +978,7 @@ void serviceBacklightIdle() {
     lcdPeekActive = false;
     return;
   }
+  if (dimApplied) setLcdBacklightMode(LcdBacklightMode::ON);
   dimApplied = false;
   if (noSleepMode) {
     // Chord-enabled: keep the backlight lit regardless of idle timers.
@@ -879,20 +995,11 @@ void serviceBacklightIdle() {
       setLcdBacklightMode(LcdBacklightMode::OFF);
       lcdPeekActive = false;
     }
-    if (!lcdTimeoutPickerActive && lightSleepEnabled && !noSleepMode &&
+    if (lightSleepEnabled && !noSleepMode &&
         !isAlarmState() && !timerBlocksSleep() &&
         !debugToneActive && !debugDididiActive && !debugRelayPulseActive && !flashlightActive &&
         !buttonC.stablePressed && !buttonD.stablePressed && !buttonE.stablePressed) {
       serviceLightSleep();
-    }
-    return;
-  }
-  if (lcdTimeoutPickerActive) {
-    lastUserActivityMs = millis();
-    if (static_cast<uint32_t>(millis() - lastUserActivityMs) >= lcdIdleTimeoutMs) {
-      setLcdBacklightMode(LcdBacklightMode::OFF);
-      lcdIdleOff = true;
-      lcdPeekActive = false;
     }
     return;
   }
@@ -916,38 +1023,6 @@ void serviceLcdNotice() {
   if (static_cast<int32_t>(millis() - lcdNoticeUntilMs) < 0) return;
   lcdNoticeUntilMs = 0;
   renderLcd();
-}
-
-void renderLcdTimeoutPicker() {
-  writeLcd("SCREEN TIMEOUT",
-           String(LCD_TIMEOUT_OPTIONS_S[lcdTimeoutIndex]) + "s Ctrl=next");
-}
-
-void enableLcdTimeoutPicker() {
-  lcdTimeoutPickerActive = true;
-  if (lcdIdleOff) {
-    setLcdBacklightMode(LcdBacklightMode::ON);
-    lcdIdleOff = false;
-    lcdPeekActive = false;
-    lcdWakePatternIndex = 0;
-  }
-  lastUserActivityMs = millis();
-  menuOpenedMs = millis();
-  lcdNoticeUntilMs = 0;
-  renderLcdTimeoutPicker();
-}
-
-void commitLcdTimeout() {
-  lcdTimeoutPickerActive = false;
-  const uint16_t selected = LCD_TIMEOUT_OPTIONS_S[lcdTimeoutIndex];
-  lcdIdleTimeoutMs = static_cast<uint32_t>(selected) * 1000UL;
-  if (preferences.putUShort("lcd_idle_s", selected) != sizeof(uint16_t)) {
-    Serial.println("[lcd] ERROR: Could not save the screen timeout to NVS.");
-  } else {
-    Serial.printf("[lcd] Screen timeout saved: %u s.\n", selected);
-  }
-  showLcdNotice("TIMEOUT SAVED", String(selected) + " SECONDS");
-  lastUserActivityMs = millis();
 }
 
 String firstNumberIn(const String &text) {
@@ -1012,8 +1087,9 @@ void makeCompactDisplay(const String &raw, String &first, String &second) {
     first = "Storage error";
     second = "Check LittleFS";
   } else if (text.startsWith("TIME NOT SET")) {
-    first = "Clock not ready";
-    second = "Check WiFi + NTP";
+    first = "Clock not set";
+    if (WiFi.status() == WL_CONNECTED) second = "Waiting for NTP";
+    else second = state == State::START_PROMPT ? "Y = set clock" : "Hold Ctrl+Z: set";
 
   // Morning routine and Fajr.
   } else if (text.startsWith("SHOWER")) {
@@ -1138,7 +1214,7 @@ void makeCompactDisplay(const String &raw, String &first, String &second) {
     first = "Work block done";
     second = "Y = Start break";
   } else if (text.startsWith("SESSION COMPLETE")) {
-    first = "Gym set finished";
+    first = todayIsGymDay() ? "Gym set finished" : "Reading finished";
     second = "Y = Start break";
   } else if (text.startsWith("POMO BREAK !!!")) {
     first = "Take a break";
@@ -1570,7 +1646,7 @@ void requestHistoryOperation(HistoryOperation operation) {
 }
 
 void serviceMenuTimeout() {
-  if (!lcdTimeoutPickerActive && !historyPromptActive) return;
+  if (!historyPromptActive) return;
   if (static_cast<uint32_t>(millis() - menuOpenedMs) >= MENU_TIMEOUT_MS) dismissOverlays();
 }
 
@@ -1591,10 +1667,11 @@ void resolveHistoryPrompt(Button button) {
   else if (operation == HistoryOperation::REDO) applyRedo();
 }
 
-void recordButtonHistory(const AppSnapshot &before, const AppSnapshot &after) {
-  if (!snapshotsDiffer(before, after)) return;
+bool recordButtonHistory(const AppSnapshot &before, const AppSnapshot &after) {
+  if (!snapshotsDiffer(before, after)) return false;
   pushSnapshot(undoHistory, undoHistoryCount, before);
   redoHistoryCount = 0;
+  return true;
 }
 
 void resetDailyState(int32_t dateKey) {
@@ -1744,23 +1821,27 @@ void endLcdPeek() {
 
 void updateButtonFeedback() {
   if (!buttonFeedbackEnabled) {
-    rgbLedWrite(Config::BUTTON_RGB_LED_PIN, 0, 0, 0);
+    setRgb(0, 0, 0);
     return;
   }
   if (buttonD.stablePressed) {
-    rgbLedWrite(Config::BUTTON_RGB_LED_PIN, 0, Config::BUTTON_RGB_BRIGHTNESS, 0);
+    setRgb(0, Config::BUTTON_RGB_BRIGHTNESS, 0);
   } else if (buttonC.stablePressed) {
-    rgbLedWrite(Config::BUTTON_RGB_LED_PIN, Config::BUTTON_RGB_DEFAULT_Z_R,
+    setRgb(Config::BUTTON_RGB_DEFAULT_Z_R,
                 Config::BUTTON_RGB_DEFAULT_Z_G, Config::BUTTON_RGB_DEFAULT_Z_B);
   } else if (buttonE.stablePressed) {
-    rgbLedWrite(Config::BUTTON_RGB_LED_PIN, 0, Config::BUTTON_RGB_BRIGHTNESS,
+    setRgb(0, Config::BUTTON_RGB_BRIGHTNESS,
                 Config::BUTTON_RGB_BRIGHTNESS);
   } else {
-    rgbLedWrite(Config::BUTTON_RGB_LED_PIN, 0, 0, 0);
+    setRgb(0, 0, 0);
   }
 }
 
 #include "lockui.inc"
+
+void lockInput() { inputLocked = true; }
+
+#include "menu_hooks.inc"
 
 InputAction readInputAction() {
   const uint32_t now = millis();
@@ -1769,23 +1850,39 @@ InputAction readInputAction() {
   const ButtonEdge ctrlEdge = updateButtonInput(buttonE, now);
   updateButtonFeedback();
 
-  // The boot picker owns all buttons. Ctrl advances, Y commits, and Z exits
-  // without changing the saved value.
-  if (lcdTimeoutPickerActive) {
-    if (ctrlEdge == ButtonEdge::RELEASED) {
-      lcdTimeoutIndex = (lcdTimeoutIndex + 1) % LCD_TIMEOUT_OPTION_COUNT;
-      renderLcdTimeoutPicker();
-      lastUserActivityMs = now;
-      menuOpenedMs = now;
-    } else if (yEdge == ButtonEdge::RELEASED) {
-      commitLcdTimeout();
-    } else if (zEdge == ButtonEdge::RELEASED) {
-      lcdTimeoutPickerActive = false;
-      lastUserActivityMs = now;
-      renderLcd();
-      Serial.println("[lcd] Screen timeout picker skipped; saved value kept.");
+  if (buttonC.lastRawPressed || buttonD.lastRawPressed || buttonE.lastRawPressed) lastTouchMs = now;
+
+  // After "Done" or opening the menu: nothing counts until every pad is released.
+  if (inputLocked) {
+    pads.active = false;
+    ctrlZChordActive = ctrlYChordActive = false;
+    noSleepHoldSinceMs = dimHoldSinceMs = 0;
+    if (doneUntilMs == 0 && !buttonC.stablePressed && !buttonD.stablePressed && !buttonE.stablePressed &&
+        !buttonC.lastRawPressed && !buttonD.lastRawPressed && !buttonE.lastRawPressed) {
+      inputLocked = false;
+      suppressZRelease = suppressYRelease = suppressCtrlRelease = false;
+      noSleepChordFired = dimChordFired = false;
     }
     return InputAction::NONE;
+  }
+  if (settingsOpen) {
+    menuInput(zEdge, yEdge, ctrlEdge, now);
+    return InputAction::NONE;
+  }
+  // Ctrl+Z held 5 s while unlocked opens the settings. A shorter one is still undo.
+  if (!lcdIdleOff && !isAlarmState() && buttonC.stablePressed && buttonE.stablePressed && !buttonD.stablePressed &&
+      !noSleepChordFired) {
+    if (settingsHoldSinceMs == 0) settingsHoldSinceMs = now == 0 ? 1 : now;
+    buttonE.longGestureFired = true; // This Ctrl press can no longer become the torch.
+    lastUserActivityMs = now;
+    if (now - settingsHoldSinceMs >= SETTINGS_HOLD_MS) {
+      settingsHoldSinceMs = 0;
+      openSettingsMenu();
+      lockInput();
+      return InputAction::NONE;
+    }
+  } else {
+    settingsHoldSinceMs = 0;
   }
 
   // Locked screen: its own gestures, no answers can leak through.
@@ -1895,22 +1992,33 @@ void toggleFlashlight() {
     Serial.println("[flashlight] Blocked: another touch pad is held with Ctrl.");
     return;
   }
-  if (wakeAlarmActive || historyStateIsRoutineAlarm(state)) {
+  if (wakeAlarmActive || (historyStateIsRoutineAlarm(state) && !routineAlarmSilenced)) {
     showLcdNotice("Alarm is active", "Light is busy");
     Serial.println("[flashlight] Ignored while an alarm owns the relays.");
     return;
   }
 
   flashlightActive = !flashlightActive;
+  flashlightKeepOn = false;
   flashlightStartedMs = flashlightActive ? millis() : 0;
   wakeLight(flashlightActive);
   showLcdNotice(flashlightActive ? "Flashlight ON" : "Flashlight OFF",
-                flashlightActive ? "Auto-off 10 min" : "");
+                flashlightActive ? "10m, hold=stay" : "");
   Serial.printf("[flashlight] %s (light relay).\n", flashlightActive ? "ON" : "OFF");
 }
 
 void updateFlashlight() {
   if (!flashlightActive) return;
+  // The same Ctrl press that lit the torch, held to 10 s, removes the time limit.
+  if (!flashlightKeepOn && buttonE.stablePressed && !buttonC.stablePressed && !buttonD.stablePressed &&
+      static_cast<int32_t>(flashlightStartedMs - buttonE.pressedSinceMs) >= 0 &&
+      millis() - buttonE.pressedSinceMs >= Config::FLASHLIGHT_KEEP_HOLD_MS) {
+    flashlightKeepOn = true;
+    lastUserActivityMs = millis();
+    showLcdNotice("Flashlight ON", "No time limit");
+    Serial.println("[flashlight] Stays on until switched off.");
+  }
+  if (flashlightKeepOn) return;
   if (static_cast<uint32_t>(millis() - flashlightStartedMs) < Config::FLASHLIGHT_AUTO_OFF_MS) return;
   flashlightActive = false;
   flashlightStartedMs = 0;
@@ -1918,15 +2026,16 @@ void updateFlashlight() {
   Serial.println("[flashlight] Automatic 10-minute shutoff.");
 }
 
-void processButtonCommand(Button button) {
-  if (clockOnlyMode) return;
+// Returns true when the press changed something.
+bool processButtonCommand(Button button) {
+  if (clockOnlyMode) return false;
   if (travelMode) {
     if (button == Button::D) setTravelMode(false);
-    return;
+    return false;
   }
   if (historyPromptActive) {
     resolveHistoryPrompt(button);
-    return;
+    return false;
   }
 
   AppSnapshot before{};
@@ -1934,7 +2043,24 @@ void processButtonCommand(Button button) {
   handleButton(button);
   AppSnapshot after{};
   captureAppSnapshot(after);
-  recordButtonHistory(before, after);
+  return recordButtonHistory(before, after);
+}
+
+// A short "Done", so a double tap cannot answer the next question too.
+void showDone() {
+  if (isAlarmState() || historyPromptActive) return;
+  doneUntilMs = millis() + DONE_MS;
+  if (doneUntilMs == 0) doneUntilMs = 1;
+  lcdNoticeUntilMs = 0;
+  lockInput();
+  writeLcd("      Done", "");
+}
+
+void serviceDone() {
+  if (doneUntilMs == 0 || static_cast<int32_t>(millis() - doneUntilMs) < 0) return;
+  doneUntilMs = 0;
+  drawnValid = false;
+  renderLcd();
 }
 
 void processInputAction(InputAction action) {
@@ -1944,7 +2070,7 @@ void processInputAction(InputAction action) {
       processButtonCommand(Button::C);
       break;
     case InputAction::D:
-      processButtonCommand(Button::D);
+      if (processButtonCommand(Button::D)) showDone();
       break;
     case InputAction::UNDO_REQUEST:
       if (!historyPromptActive) requestHistoryOperation(HistoryOperation::UNDO);
@@ -2008,10 +2134,10 @@ void serviceMenuTimeout();
 void startMealTimer(State timerState, const String &label);
 void updateTimer();
 void handleButton(Button button);
-void wakeAlarmStart();
 void stopAllAlarmOutputs();
 
 void transition(State next) {
+  if (next == State::SLEEP_STEP_1) sleepRoutineSinceEpoch = static_cast<uint32_t>(nowEpoch());
   state = next;
   saved.state = static_cast<uint16_t>(next);
   enterState(next);
@@ -2079,104 +2205,7 @@ void startStopwatch(State timerState, const String &label, uint16_t recommended)
   showRemaining(label, 0, recommended);
 }
 
-void runAlarmPattern() {
-  uint32_t now = millis();
-  if (now - alarmPatternMs < 170) return;
-  alarmPatternMs = now;
-  // Four short tones, then a short pause; repeat until D.
-  static const uint16_t pattern[] = {1050, 0, 1050, 0, 1050, 0, 1050, 0, 0, 0};
-  uint16_t hz = pattern[alarmBeepIndex];
-  if (hz) speakerTone(hz); else speakerSilence();
-  alarmBeepIndex = (alarmBeepIndex + 1) % (sizeof(pattern) / sizeof(pattern[0]));
-}
-
-void startRepeatingAlarm() {
-  dismissOverlays();
-  flashlightActive = false;
-  flashlightStartedMs = 0;
-  wakeLight(false);
-  alarmBeepIndex = 0;
-  alarmPatternMs = millis() - 170;
-  speakerStop();
-}
-
-void stopAllAlarmOutputs() {
-  speakerStop();
-  wakeLight(false);
-  wakeAlarmActive = false;
-}
-
-void wakeAlarmStart() {
-  dismissOverlays();
-  flashlightActive = false;
-  flashlightStartedMs = 0;
-  wakeAlarmActive = true;
-  wakeAlarmStage = 1;
-  audioPatternIndex = 0;
-  audioPatternStartMs = millis();
-  wakeStageStartMs = millis();
-  lastWakeBlinkMs = millis();
-  wakeBlinkOn = true;
-  wakeLight(false);
-  speakerStop();
-  showMessage("WAKEUP!!! / PRESS Y WHEN DONE");
-  state = State::WAKE_ALARM;
-  saved.state = static_cast<uint16_t>(state);
-  saveProgress();
-}
-
-void updateWakeAlarm() {
-  if (!wakeAlarmActive) return;
-  uint32_t now = millis();
-  const uint32_t stageMs = Config::WAKE_STAGE_MINUTES * 60UL * 1000UL;
-  if (scaledElapsedMs(wakeStageStartMs) >= stageMs) {
-    ++wakeAlarmStage;
-    wakeStageStartMs = now;
-    if (wakeAlarmStage > 5) {
-      stopAllAlarmOutputs();
-      bootedBeforeFajr = false; // Failed wake-up: no immediate retrigger.
-      startWindowCountdown = false;
-      transition(State::START_PROMPT);
-      return;
-    }
-  }
-
-  if (wakeAlarmStage == 1) {
-    wakeLight(false);
-    speakerStop();
-  } else if (wakeAlarmStage == 2) {
-    wakeLight(true);
-    speakerStop();
-  } else if (wakeAlarmStage == 3) {
-    if (now - lastWakeBlinkMs >= 500) {
-      lastWakeBlinkMs = now;
-      wakeBlinkOn = !wakeBlinkOn;
-      wakeLight(wakeBlinkOn);
-    }
-    speakerStop();
-  } else if (wakeAlarmStage == 4) {
-    if (now - lastWakeBlinkMs >= 500) {
-      lastWakeBlinkMs = now;
-      wakeBlinkOn = !wakeBlinkOn;
-      wakeLight(wakeBlinkOn);
-    }
-    runAlarmPattern();
-  } else {
-    // There is no music file/player in the supplied hardware. This repeating
-    // multi-note melody is an audible temporary substitute over the AUX amp.
-    if (now - lastWakeBlinkMs >= 500) {
-      lastWakeBlinkMs = now;
-      wakeBlinkOn = !wakeBlinkOn;
-      wakeLight(wakeBlinkOn);
-    }
-    static const uint16_t notes[] = {523, 659, 784, 1047, 784, 659, 523, 784};
-    if (now - audioPatternStartMs >= 320) {
-      audioPatternStartMs = now;
-      speakerTone(notes[audioPatternIndex % (sizeof(notes) / sizeof(notes[0]))]);
-      ++audioPatternIndex;
-    }
-  }
-}
+#include "alarms.inc"
 
 void updateTimer() {
   if (timerMode == TimerMode::NONE) return;
@@ -2234,12 +2263,12 @@ void startPrayerCheck(State continuation) {
 void continuePrayerCheck() {
   PrayerDay day{};
   tm local{};
-  if (!getLocalTimeSafe(local) || !prayerTimes.find(makeDateKey(local), day)) {
+  if (!getLocalTimeSafe(local) || !prayerFor(workingDateKey(local), day)) {
     prayerCheckActive = false;
     transition(prayerReturnState);
     return;
   }
-  uint16_t minuteNow = currentMinuteOfDay(local);
+  const int32_t minuteNow = routineMinute(local);
   while (prayerScanIndex < 3) {
     uint8_t index = prayerScanIndex;
     if (!(saved.prayerDone & (1U << index)) && prayerArrived(index, day, minuteNow)) {
@@ -2261,7 +2290,7 @@ void afterPrayerDone() {
   // Lunch is offered immediately after Dhuhr+Asr, if at least 25 minutes remain.
   tm local{};
   if (currentPrayerIndex == 1 && saved.lunchDecision == 0 && getLocalTimeSafe(local)) {
-    if (secondsSinceLocalMidnight(local) + Config::MEAL_RECOMMENDED_MINUTES * 60UL <= Config::WORK_CUTOFF * 60UL) {
+    if (routineSeconds(local) + Config::MEAL_RECOMMENDED_MINUTES * 60L <= Config::WORK_CUTOFF * 60L) {
       prompt(State::LUNCH_ASK, "DO YOU WANT TO EAT LUNCH? PRESS Y FOR YES, Z FOR NO",
              State::LUNCH_FOOD, State::PRAYER_PROMPT);
       return;
@@ -2342,7 +2371,7 @@ void beginSelectedFlow() {
     showMessage("TIME NOT SET / CONNECT WIFI OR CHECK CLOCK");
     return;
   }
-  uint16_t minuteNow = currentMinuteOfDay(local);
+  const int32_t minuteNow = routineMinute(local);
   // The source specification overlaps exactly 16:20. Deterministic choice:
   // Flow B starts at 16:20; this threshold is centralized in config.h.
   if (minuteNow >= Config::FLOW_C_START) beginFlowC();
@@ -2369,7 +2398,7 @@ void startRelaxation() {
   tm local{};
   if (!getLocalTimeSafe(local)) { afterRelaxation(); return; }
   time_t now = nowEpoch();
-  time_t cutoff = now - secondsSinceLocalMidnight(local) + Config::RELAXATION_CUTOFF * 60UL;
+  time_t cutoff = now - routineSeconds(local) + Config::RELAXATION_CUTOFF * 60L;
   if (now >= cutoff) {
     setFlag(PF_RELAX_COMPLETE);
     afterRelaxation();
@@ -2386,7 +2415,7 @@ void afterRelaxation() {
   setFlag(PF_RELAX_COMPLETE);
   tm local{};
   if (!getLocalTimeSafe(local)) { startGymLibrary(); return; }
-  bool enoughForHomeTrip = secondsSinceLocalMidnight(local) + Config::HOME_TRIP_MINUTES * 60UL <= Config::WORK_CUTOFF * 60UL;
+  bool enoughForHomeTrip = routineSeconds(local) + Config::HOME_TRIP_MINUTES * 60L <= Config::WORK_CUTOFF * 60L;
   if (enoughForHomeTrip) {
     locationState = Location::OUTSIDE;
     prompt(State::RETURN_HOME_AFTER_RELAX,
@@ -2461,17 +2490,17 @@ void startGateWait() {
   tm local{};
   if (!getLocalTimeSafe(local)) { showMessage("TIME NOT SET / WAITING FOR CLOCK"); return; }
   time_t now = nowEpoch();
-  uint16_t minuteNow = currentMinuteOfDay(local);
+  const int32_t minuteNow = routineMinute(local);
   if (minuteNow >= Config::GYM_GATE) {
     prompt(State::CALL_ASK, "DO YOU WANT TO TALK WITH HER TODAY? PRESS Y FOR YES, Z FOR NO",
            State::CALL_TIMER, State::VENUE_START);
   } else {
-    uint16_t remaining = Config::GYM_GATE - minuteNow;
+    const int32_t remaining = Config::GYM_GATE - minuteNow;
     gateEpoch = now + remaining * 60UL - local.tm_sec;
     state = State::WAIT_GATE;
     saved.state = static_cast<uint16_t>(state);
     saveProgress();
-    showMessage("WAIT TILL 4:30PM / NOW: " + formatClock(minuteNow));
+    showMessage("WAIT TILL 4:30PM / NOW: " + formatClock(currentMinuteOfDay(local)));
   }
 }
 
@@ -2569,16 +2598,15 @@ void enterState(State next) {
       break;
     case State::GET_READY: {
       tm local{};
-      uint32_t predictedEndSeconds = static_cast<uint32_t>(Config::RELAXATION_CUTOFF) * 60UL;
+      int32_t predictedEndSeconds = static_cast<int32_t>(Config::RELAXATION_CUTOFF) * 60L;
       if (getLocalTimeSafe(local)) {
-        uint32_t afterNinetyMinutes = secondsSinceLocalMidnight(local) +
-                                      static_cast<uint32_t>(Config::RELAXATION_MINUTES) * 60UL;
-        predictedEndSeconds = std::min<uint32_t>(predictedEndSeconds, afterNinetyMinutes);
+        const int32_t afterNinetyMinutes = routineSeconds(local) + Config::RELAXATION_MINUTES * 60L;
+        predictedEndSeconds = std::min<int32_t>(predictedEndSeconds, afterNinetyMinutes);
       }
-      uint32_t lastHomeTripStart = static_cast<uint32_t>(Config::WORK_CUTOFF - Config::HOME_TRIP_MINUTES) * 60UL;
+      const int32_t lastHomeTripStart = (Config::WORK_CUTOFF - Config::HOME_TRIP_MINUTES) * 60L;
       relaxWillSkipHome = predictedEndSeconds > lastHomeTripStart;
       tm today{};
-      wakeClothesAreGymSuit = getLocalTimeSafe(today) && isGymDay(today) && relaxWillSkipHome;
+      wakeClothesAreGymSuit = getLocalTimeSafe(today) && isGymDay(routineDate(today)) && relaxWillSkipHome;
       String first = wakeClothesAreGymSuit ? "WEAR YOUR GYM SUIT" : "WEAR OUTSIDE CLOTHES";
       prompt(State::GET_READY,
              "1. " + first + " 2. GO TO BATH 3. GET WUDU / PRESS Y WHEN READY",
@@ -2588,16 +2616,16 @@ void enterState(State next) {
     case State::WAIT_FAJR: {
       PrayerDay day{};
       tm local{};
-      if (!getLocalTimeSafe(local) || !prayerTimes.find(makeDateKey(local), day)) {
+      if (!getLocalTimeSafe(local) || !prayerFor(workingDateKey(local), day)) {
         currentMessage = "No Fajr time / Y=Continue";
         setLcdRows("No Fajr time", "Y=Continue");
         break;
       }
-      uint16_t nowMinute = currentMinuteOfDay(local);
+      const int32_t nowMinute = routineMinute(local);
       if (nowMinute >= day.fajrMinute) {
         transition(State::FAJR_PRAYER);
       } else {
-        uint16_t remaining = day.fajrMinute - nowMinute;
+        const int32_t remaining = day.fajrMinute - nowMinute;
         showMessage("WAIT " + String(remaining) + "M FOR FAJR AZAN / " + formatClock(day.fajrMinute));
       }
       break;
@@ -2608,12 +2636,10 @@ void enterState(State next) {
       break;
     case State::GYM_CLOTHES_RECHECK: {
       tm local{};
-      if (getLocalTimeSafe(local) && isGymDay(local)) {
-        uint32_t afterNinetyMinutes = secondsSinceLocalMidnight(local) +
-                                      static_cast<uint32_t>(Config::RELAXATION_MINUTES) * 60UL;
-        uint32_t endSeconds = std::min<uint32_t>(
-          static_cast<uint32_t>(Config::RELAXATION_CUTOFF) * 60UL, afterNinetyMinutes);
-        uint32_t lastHomeTripStart = static_cast<uint32_t>(Config::WORK_CUTOFF - Config::HOME_TRIP_MINUTES) * 60UL;
+      if (getLocalTimeSafe(local) && isGymDay(routineDate(local))) {
+        const int32_t afterNinetyMinutes = routineSeconds(local) + Config::RELAXATION_MINUTES * 60L;
+        const int32_t endSeconds = std::min<int32_t>(Config::RELAXATION_CUTOFF * 60L, afterNinetyMinutes);
+        const int32_t lastHomeTripStart = (Config::WORK_CUTOFF - Config::HOME_TRIP_MINUTES) * 60L;
         bool noHome = endSeconds > lastHomeTripStart;
         if (noHome && !wakeClothesAreGymSuit) {
           prompt(State::GYM_CLOTHES_RECHECK,
@@ -3053,13 +3079,13 @@ void finalPrayerWait(bool saveCheckpoint) {
   }
   PrayerDay day{};
   tm local{};
-  if (!getLocalTimeSafe(local) || !prayerTimes.find(makeDateKey(local), day)) {
+  if (!getLocalTimeSafe(local) || !prayerFor(workingDateKey(local), day)) {
     finishSleep();
     return;
   }
-  uint16_t nowMinute = currentMinuteOfDay(local);
+  const int32_t nowMinute = routineMinute(local);
   int nextIndex = -1;
-  uint16_t nextMinute = 1440;
+  int32_t nextMinute = 100000;
   for (uint8_t i = 0; i < 3; ++i) {
     if (!(saved.prayerDone & (1U << i))) {
       uint16_t pmin = prayerMinute(i, day);
@@ -3186,7 +3212,7 @@ void resumeInterrupted(bool isD) {
       saveProgress();
       tm local{};
       if (getLocalTimeSafe(local)) {
-        uint16_t m = currentMinuteOfDay(local);
+        const int32_t m = routineMinute(local);
         if (m >= Config::FLOW_C_START && interrupted == State::EVENING_PRAY_QUESTION &&
             static_cast<State>(saved.interruptedNextD) != State::DINNER_ASK) {
           showEveningResumeQuestion(static_cast<State>(saved.interruptedNextD));
@@ -3274,7 +3300,7 @@ void handleButton(Button button) {
     case State::WAIT_FAJR: {
       PrayerDay day{};
       tm local{};
-      if (isD && (!getLocalTimeSafe(local) || !prayerTimes.find(makeDateKey(local), day))) {
+      if (isD && (!getLocalTimeSafe(local) || !prayerFor(workingDateKey(local), day))) {
         transition(State::FAJR_PRAYER);
       }
       break;
@@ -3298,7 +3324,7 @@ void handleButton(Button button) {
           showMessage("TIME NOT SET / CHECK WIFI AND CLOCK");
           break;
         }
-        if (currentMinuteOfDay(local) >= Config::RELAXATION_CUTOFF) {
+        if (routineMinute(local) >= Config::RELAXATION_CUTOFF) {
           setFlag(PF_RELAX_COMPLETE);
           afterRelaxation();
         } else {
@@ -3648,8 +3674,9 @@ String stateName(State s) {
 // -----------------------------------------------------------------------------
 bool isAlarmState() {
   if (travelMode || clockOnlyMode) return false;
-  return wakeAlarmActive || state == State::RELAX_ALARM || state == State::POMO_ALARM ||
-         state == State::CALL_ALARM || state == State::GYM_ALARM;
+  if (wakeAlarmActive) return true;
+  return !routineAlarmSilenced && (state == State::RELAX_ALARM || state == State::POMO_ALARM ||
+                                   state == State::CALL_ALARM || state == State::GYM_ALARM);
 }
 
 // -----------------------------------------------------------------------------
@@ -3743,8 +3770,10 @@ uint32_t lightSleepSeconds() {
 }
 
 bool lightSleepSafeToEnter() {
-  if (amplifierShutdownAtMs != 0 || clockResyncActive || overlayActive()) return false;
-  if (lcdPeekActive || menuPage != 0) return false;
+  if (amplifierShutdownAtMs != 0 || clockResyncActive) return false;
+  // The clock panel may stay on a lit screen while sleeping; other overlays may not.
+  if (historyPromptActive || lcdNoticeUntilMs != 0 || (panelShown != PANEL_NONE && panelShown != PANEL_CLOCK)) return false;
+  if (lcdPeekActive || menuPage != 0 || settingsOpen || doneUntilMs != 0 || Music::active()) return false;
   // Sleeping drops the USB console, so stay awake while it is in use.
   // In sleep debug mode the console only holds the chip awake for 30 s.
   if (uartUsed && millis() - lastUartInputMs < (sleepDebugActive() ? 30000UL : 10UL * 60UL * 1000UL)) return false;
@@ -3752,9 +3781,9 @@ bool lightSleepSafeToEnter() {
   if (!sleepDebugActive() && HWCDC::isPlugged()) return false; // Connected to a computer.
 #endif
   if (static_cast<int32_t>(millis() - lightSleepBlockedUntilMs) < 0) return false;
-  if (!lightSleepEnabled || !lcdIdleOff || lcdBacklightMode != LcdBacklightMode::OFF ||
-      lcdTimeoutPickerActive) return false;
-  if (noSleepMode || dimAlways || isAlarmState() || wakeAlarmActive || debugToneActive || debugDididiActive ||
+  const bool dark = lcdIdleOff && lcdBacklightMode == LcdBacklightMode::OFF;
+  if (!lightSleepEnabled || (!dark && !litSleepAllowed())) return false;
+  if (noSleepMode || isAlarmState() || wakeAlarmActive || debugToneActive || debugDididiActive ||
       debugRelayPulseActive || flashlightActive || timerBlocksSleep()) return false;
   if (buttonC.stablePressed || buttonD.stablePressed || buttonE.stablePressed ||
       buttonC.lastRawPressed || buttonD.lastRawPressed || buttonE.lastRawPressed) return false;
@@ -3762,9 +3791,17 @@ bool lightSleepSafeToEnter() {
   return true;
 }
 
+// Always-dim and the lit clock-only screens also sleep, a few seconds after a touch.
+bool litSleepAllowed() {
+  if (lcdIdleOff || millis() - lastTouchMs < 5000UL) return false;
+  if (clockOnlyMode && clockScreenMode == CLOCK_SCREEN_FULL) return lcdBacklightMode != LcdBacklightMode::OFF;
+  return (dimAlways || (clockOnlyMode && clockScreenMode == CLOCK_SCREEN_DIM)) &&
+         lcdBacklightMode == LcdBacklightMode::PWM;
+}
+
 void serviceLightSleep() {
   if (!lightSleepSafeToEnter()) return;
-  rgbLedWrite(Config::BUTTON_RGB_LED_PIN, 0, 0, 0);
+  setRgb(0, 0, 0);
   const esp_err_t yWake = gpio_wakeup_enable(static_cast<gpio_num_t>(Config::BUTTON_Y), GPIO_INTR_HIGH_LEVEL);
   const esp_err_t zWake = gpio_wakeup_enable(static_cast<gpio_num_t>(Config::BUTTON_Z), GPIO_INTR_HIGH_LEVEL);
   const esp_err_t ctrlWake = gpio_wakeup_enable(static_cast<gpio_num_t>(Config::BUTTON_CTRL), GPIO_INTR_HIGH_LEVEL);
@@ -3779,7 +3816,26 @@ void serviceLightSleep() {
     }
     return;
   }
-  const uint64_t sleepUs = limitSleepToTimer(static_cast<uint64_t>(lightSleepSeconds()) * 1000000ULL);
+  uint64_t sleepUs = limitSleepToTimer(static_cast<uint64_t>(lightSleepSeconds()) * 1000000ULL);
+  const bool lit = !lcdIdleOff;
+  const bool pwm = lit && lcdBacklightMode == LcdBacklightMode::PWM;
+  if (lit) {
+    // Wake when the minute on screen changes.
+    tm local{};
+    if (getLocalTimeSafe(local)) sleepUs = std::min<uint64_t>(sleepUs, (60 - local.tm_sec % 60) * 1000000ULL);
+    if (timerMode == TimerMode::COUNTDOWN && !clockOnlyMode) {
+      const uint64_t elapsed = scaledElapsedMs(timerStartMs);
+      if (elapsed < timerDurationMs) {
+        sleepUs = std::min<uint64_t>(sleepUs, ((timerDurationMs - elapsed) % 60000 + 20) * 1000ULL);
+      }
+    }
+    gpio_sleep_sel_dis(static_cast<gpio_num_t>(Config::LCD_BACKLIGHT));
+    if (pwm) {
+      keepBacklightAwake();
+      esp_sleep_pd_config(ESP_PD_DOMAIN_RC_FAST, ESP_PD_OPTION_ON);
+    }
+  }
+  feedWatchdog();
   esp_sleep_enable_timer_wakeup(sleepUs);
   if (sleepDebug) {
     char note[64];
@@ -3788,6 +3844,8 @@ void serviceLightSleep() {
   }
   const uint32_t sleptFrom = millis();
   const esp_err_t result = esp_light_sleep_start();
+  if (pwm) esp_sleep_pd_config(ESP_PD_DOMAIN_RC_FAST, ESP_PD_OPTION_OFF);
+  feedWatchdog();
   const bool byTouch = esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO;
   if (result == ESP_OK) recordSleep(millis() - sleptFrom, byTouch);
   // After a touch, stay awake long enough for the unlock taps.
@@ -3955,21 +4013,41 @@ void applyLcdContrast() {
 void applyLcdBacklight() {
   if (lcdBacklightMode != LcdBacklightMode::PWM || !lcdBacklightPwmAttached) return;
 
-  const uint32_t maximum = (1UL << Config::LCD_PWM_BITS) - 1UL;
+  const uint32_t maximum = (1UL << Config::LCD_BACKLIGHT_PWM_BITS) - 1UL;
   // Active LOW: a smaller duty means more time at the backlight-on level.
   const uint32_t duty = ((100UL - lcdBacklightPercent) * maximum) / 100UL;
   pwmWriteDuty(Config::LCD_BACKLIGHT, BACKLIGHT_PWM_CHANNEL, duty);
 }
 
+// Lets the running backlight PWM continue while the chip light-sleeps.
+bool backlightSleepReady = false;
+void keepBacklightAwake() {
+  if (backlightSleepReady) return;
+  ledc_channel_handle_t *bus = static_cast<ledc_channel_handle_t *>(
+      perimanGetPinBus(Config::LCD_BACKLIGHT, ESP32_BUS_TYPE_LEDC));
+  if (!bus) return;
+  ledc_channel_config_t channel{};
+  channel.speed_mode = static_cast<ledc_mode_t>(bus->channel / SOC_LEDC_CHANNEL_NUM);
+  channel.channel = static_cast<ledc_channel_t>(bus->channel % SOC_LEDC_CHANNEL_NUM);
+  channel.timer_sel = static_cast<ledc_timer_t>(bus->timer_num);
+  channel.gpio_num = Config::LCD_BACKLIGHT;
+  channel.duty = ledc_get_duty(channel.speed_mode, channel.channel);
+  channel.sleep_mode = LEDC_SLEEP_MODE_KEEP_ALIVE;
+  backlightSleepReady = ledc_channel_config(&channel) == ESP_OK;
+}
+
 bool setLcdBacklightMode(LcdBacklightMode mode) {
+  // "On" means the chosen brightness.
+  if (mode == LcdBacklightMode::ON && lcdBacklightPwmMode && lcdBacklightPercent < 100) mode = LcdBacklightMode::PWM;
   if (mode == LcdBacklightMode::PWM) {
     if (!lcdBacklightPwmAttached) {
       if (!pwmAttachPin(Config::LCD_BACKLIGHT, BACKLIGHT_PWM_CHANNEL,
-                        lcdBacklightFrequency, Config::LCD_PWM_BITS)) {
+                        lcdBacklightFrequency, Config::LCD_BACKLIGHT_PWM_BITS)) {
         Serial.println("[lcd] Backlight PWM attachment failed.");
         return false;
       }
       lcdBacklightPwmAttached = true;
+      backlightSleepReady = false;
     }
 
     lcdBacklightMode = LcdBacklightMode::PWM;
@@ -4019,7 +4097,7 @@ void jumpToNextTimeGate() {
     Serial.println("[next] Wake-up escalation advanced by one stage.");
     return;
   }
-  if (isAlarmState()) {
+  if (historyStateIsRoutineAlarm(state)) {
     Serial.println("[next] Acknowledging the active alarm with simulated Y.");
     processButtonCommand(Button::D);
     return;
@@ -4090,6 +4168,7 @@ void jumpToNextTimeGate() {
 }
 
 #include "features.inc"
+#include "menu.inc"
 
 void processUartCommand(String command) {
   command.trim();
@@ -4097,11 +4176,13 @@ void processUartCommand(String command) {
   String lower = command;
   lower.toLowerCase();
 
+  if (menuPage == 0 && handleSettingCommand(lower)) return;
   if (handleFeatureCommand(command, lower)) return;
 
   if (lower == "help" || lower == "?") {
     printUartHelp();
     printFeatureHelp();
+    printSettingHelp();
   } else if (lower == "wifi" || lower == "wifi status") {
     printWifiStatus();
   } else if (lower == "wifi on") {
@@ -4142,8 +4223,8 @@ void processUartCommand(String command) {
     Serial.println("[buttons] RGB combo colors DISABLED and saved.");
   } else if (lower == "buttons") {
     Serial.println("Y = YES/DONE/CONTINUE (GPIO 12); Z = NO/ALT/BACK (GPIO 13).");
-    Serial.println("Ctrl=GPIO 14; Ctrl+Z undo; Ctrl+Y redo; hold Ctrl 5s=torch.");
-    Serial.println("Future tab-like menus: Ctrl=Tab, Y=OK, Z=Back.");
+    Serial.println("Ctrl=GPIO 14; Ctrl+Z undo; hold Ctrl+Z 5s=settings; Ctrl+Y redo; hold Ctrl 5s=torch (10s=stays on).");
+    Serial.println("In settings: Ctrl=next, Y=select, Z=back.");
     Serial.println("Food: Y = I HAVE FOOD; Z = I MUST COOK.");
   } else if (lower == "status" || lower == "test") {
     printDebugStatus();
@@ -4154,7 +4235,12 @@ void processUartCommand(String command) {
     if (!parseDebugDateTime(lower, epoch)) {
       Serial.println("Usage: clock set YYYY-MM-DD HH:MM:SS");
     } else {
+      const time_t previous = nowEpoch();
       setDebugClockEpoch(epoch);
+      if (previous - epoch >= 12L * 3600L && saved.dateKey != 0) {
+        tm now{};
+        if (getLocalTimeSafe(now)) saved.dateKey = planDateKey(now);
+      }
       Serial.println("[clock] Simulated local clock set.");
       printClockStatus();
     }
@@ -4172,7 +4258,7 @@ void processUartCommand(String command) {
       PrayerDay testDay{};
       bootedBeforeFajr = prayerTimes.find(makeDateKey(local), testDay) &&
                          currentMinuteOfDay(local) < testDay.fajrMinute;
-      resetDailyState(makeDateKey(local));
+      resetDailyState(planDateKey(local));
       transition(State::START_PROMPT);
       Serial.println("[test] Fresh RAM-only test day. Press Y or inject: button Y.");
     }
@@ -4335,8 +4421,7 @@ void processUartCommand(String command) {
       if (!parsePercentValue(lower.substring(7), percent)) {
         Serial.println("Usage: volume <0..100>");
       } else {
-        speakerVolumePercent = static_cast<uint8_t>(percent);
-        speakerApplyVolume();
+        setVolume(static_cast<uint8_t>(percent));
         Serial.printf("[audio] AUX signal amplitude: %u%% requested, %u%% effective.\n",
                       speakerVolumePercent, effectiveAudioVolumePercent());
       }
@@ -4723,21 +4808,32 @@ void updateTimerAndClock() {
   tm local{};
   if (!getLocalTimeSafe(local)) return;
 
+  // The planner day ends at the chosen time, exactly once per night.
+  if (isSleepRoutineState(state) && sleepRoutineSinceEpoch == 0) sleepRoutineSinceEpoch = nowEpoch();
+  const State current = state == State::RESUME_PROMPT || state == State::RESUME_STEP
+                            ? static_cast<State>(saved.interruptedState) : state;
+  if (dayShouldReset(local, current, sleepRoutineSinceEpoch)) {
+    closeSettingsMenu();
+    resetDailyState(planDateKey(local));
+    sleepRoutineSinceEpoch = 0;
+    bootedBeforeFajr = true;
+  }
+
   if (state == State::SLEEP_SCREEN) {
-    PrayerDay day{};
-    if (prayerTimes.find(makeDateKey(local), day)) {
-      uint16_t nowMinute = currentMinuteOfDay(local);
-      int32_t secondsToFajr = static_cast<int32_t>(day.fajrMinute) * 60 -
-                              (static_cast<int32_t>(nowMinute) * 60 + local.tm_sec);
-      if (secondsToFajr <= 0) secondsToFajr += 24 * 3600;
-      uint32_t hours = secondsToFajr / 3600;
-      uint32_t minutes = (secondsToFajr % 3600) / 60;
+    int32_t secondsToFajr = 0;
+    if (!flagSet(PF_DAY_STARTED) && wakeElapsedSeconds(local) >= 0) {
+      bootedBeforeFajr = true;
+      transition(State::START_PROMPT); // The alarm starts below.
+    } else if (secondsToNextFajr(local, secondsToFajr)) {
+      const uint32_t hours = secondsToFajr / 3600;
+      const uint32_t minutes = (secondsToFajr % 3600) / 60;
       if (millis() - lastTimerDisplayMs >= 10000) {
         lastTimerDisplayMs = millis();
         showMessage("SLEEP TILL FAJR / REMAINING: " + String(hours) + "h" + twoDigits(minutes) + "m");
       }
-      if (secondsToFajr <= Config::START_BEFORE_FAJR * 60L) {
+      if (secondsToFajr <= Config::START_BEFORE_FAJR * 60L && !flagSet(PF_SLEEP_COMPLETE)) {
         startWindowCountdown = true;
+        bootedBeforeFajr = true;
         lastTimerDisplayMs = 0;
         transition(State::START_PROMPT);
         showMessage("SLEEP TILL FAJR " + String((secondsToFajr + 59) / 60) + "m / PRESS Y TO START YOUR DAY");
@@ -4761,19 +4857,17 @@ void updateTimerAndClock() {
   }
 
   if (state == State::START_PROMPT && bootedBeforeFajr && !flagSet(PF_DAY_STARTED)) {
-    PrayerDay day{};
-    if (prayerTimes.find(makeDateKey(local), day) && currentMinuteOfDay(local) >= day.fajrMinute) {
-      wakeAlarmStart();
-    }
+    const int32_t elapsed = wakeElapsedSeconds(local);
+    if (elapsed >= 0) wakeAlarmStart(elapsed);
   }
 
   if (state == State::WAIT_FAJR) {
     PrayerDay day{};
-    if (prayerTimes.find(makeDateKey(local), day)) {
-      if (currentMinuteOfDay(local) >= day.fajrMinute) { transition(State::FAJR_PRAYER); wakeScreen(); }
+    if (prayerFor(workingDateKey(local), day)) {
+      if (routineMinute(local) >= day.fajrMinute) { transition(State::FAJR_PRAYER); wakeScreen(); }
       else if (millis() - lastTimerDisplayMs >= 10000) {
         lastTimerDisplayMs = millis();
-        showMessage("WAIT " + String(day.fajrMinute - currentMinuteOfDay(local)) + "M FOR FAJR AZAN");
+        showMessage("WAIT " + String(day.fajrMinute - routineMinute(local)) + "M FOR FAJR AZAN");
       }
     }
   }
@@ -4790,7 +4884,7 @@ void updateTimerAndClock() {
 
   if (state == State::FINAL_PRAYER_WAIT) {
     PrayerDay day{};
-    if (prayerTimes.find(makeDateKey(local), day)) {
+    if (prayerFor(workingDateKey(local), day)) {
       if (hasPendingArrivedPrayer()) { startPrayerCheck(State::DONE_SLEEP); wakeScreen(); }
       else if (millis() - lastTimerDisplayMs >= 10000) finalPrayerWait(false);
     } else finishSleep();
@@ -4802,12 +4896,6 @@ void updateTimerAndClock() {
     wakeScreen();
   }
 
-  // Calendar day always resets at local midnight, regardless of current activity.
-  int32_t today = makeDateKey(local);
-  if (saved.dateKey != static_cast<uint32_t>(today)) {
-    resetDailyState(today);
-    bootedBeforeFajr = true;
-  }
 }
 
 // -----------------------------------------------------------------------------
@@ -4830,7 +4918,7 @@ constexpr uint32_t BOOT_PROMPT_TIMEOUT_MS = 30000;
 // Bounded, so a stuck touch pad cannot freeze the boot.
 void waitForPinRelease(uint8_t pin) {
   const uint32_t started = millis();
-  while (isButtonPressed(pin) && millis() - started < 5000) delay(5);
+  while (isButtonPressed(pin) && millis() - started < 5000) { feedWatchdog(); delay(5); }
 }
 
 Button waitForBootRetryChoice(const char *topic, const char *lcdTitle) {
@@ -4838,6 +4926,7 @@ Button waitForBootRetryChoice(const char *topic, const char *lcdTitle) {
   Serial.printf("\n[boot] %s failed. Press Y to retry press Z to skip.\n", topic);
   const uint32_t promptStarted = millis();
   while (millis() - promptStarted < BOOT_PROMPT_TIMEOUT_MS) {
+    feedWatchdog();
     if (isButtonPressed(Config::BUTTON_C)) {
       delay(Config::BUTTON_DEBOUNCE_MS);
       if (isButtonPressed(Config::BUTTON_C)) {
@@ -4881,6 +4970,7 @@ bool selectManualClock() {
   uint32_t lastInputMs = millis();
   draw();
   for (;;) {
+    feedWatchdog();
     if (diagnosticPressedMask() != 0) lastInputMs = millis();
     else if (millis() - lastInputMs >= 60000) {
       Serial.println("[clock] No answer; continuing with an unconfirmed clock.");
@@ -4922,6 +5012,7 @@ bool selectManualClock() {
             timeval tv{}; tv.tv_sec = epoch; settimeofday(&tv, nullptr);
             clockReady = true;
             clockVerified = true;
+            onClockCorrected(current);
             Serial.println("[clock] Manual time saved.");
             return true;
           }
@@ -4947,6 +5038,7 @@ bool connectWifiWithUserRetry() {
       const uint32_t started = millis();
       while (WiFi.status() != WL_CONNECTED &&
              millis() - started < Config::WIFI_CONNECT_TIMEOUT_MS) {
+        feedWatchdog();
         delay(250);
         Serial.print('.');
       }
@@ -5011,6 +5103,7 @@ bool synchronizeNtpWithFallback() {
             wifiReady = false;
             return false;
           }
+          feedWatchdog();
           delay(200);
         }
       }
@@ -5038,37 +5131,74 @@ void chooseStartScreen() {
     return;
   }
   clockReady = true;
-  const int32_t today = makeDateKey(local);
-  if (saved.dateKey != static_cast<uint32_t>(today)) resetDailyState(today);
+  const State interrupted = static_cast<State>(saved.interruptedState);
+  if (sleepRoutineSinceEpoch == 0 && isSleepRoutineState(interrupted)) sleepRoutineSinceEpoch = saved.lastSavedEpoch;
+  if (dayShouldReset(local, interrupted, sleepRoutineSinceEpoch)) {
+    resetDailyState(planDateKey(local));
+  }
 
+  const int32_t today = makeDateKey(local);
   PrayerDay day{};
-  const bool hasPrayer = prayerTimes.find(today, day);
-  const uint16_t nowMinute = currentMinuteOfDay(local);
-  bootedBeforeFajr = hasPrayer && nowMinute < day.fajrMinute;
-  if (flagSet(PF_SLEEP_COMPLETE)) transition(State::SLEEP_SCREEN);
+  const bool hasPrayer = prayerFor(today, day);
+  const int32_t nowMinute = currentMinuteOfDay(local);
+  bootedBeforeFajr = hasPrayer && nowMinute < day.fajrMinute + WAKE_WINDOW_S / 60;
+  const bool nextDay = daysBetween(today, workingDateKey(local)) > 0; // Day ended before 00:00.
+  if (!flagSet(PF_DAY_STARTED) && wakeElapsedSeconds(local) >= 0) transition(State::START_PROMPT);
+  else if (flagSet(PF_SLEEP_COMPLETE)) transition(State::SLEEP_SCREEN);
   else if (hasAnyProgress()) transition(State::RESUME_PROMPT);
-  else if (hasPrayer && nowMinute + Config::START_BEFORE_FAJR < day.fajrMinute) transition(State::SLEEP_SCREEN);
+  else if (nextDay || (hasPrayer && nowMinute + Config::START_BEFORE_FAJR < day.fajrMinute)) transition(State::SLEEP_SCREEN);
   else transition(State::START_PROMPT);
 }
 
-// If the clock was never confirmed, keep trying NTP quietly every 5 minutes.
+// A clock moved backwards must not leave the loaded day in the future.
+void onClockCorrected(time_t previous) {
+  tm local{};
+  if (saved.dateKey == 0 || previous - time(nullptr) < 12L * 3600L || !getLocalTimeSafe(local)) return;
+  const int32_t plan = planDateKey(local);
+  if (daysBetween(plan, saved.dateKey) > 0) { saved.dateKey = plan; saveProgress(); }
+}
+
+bool syncRequested = false;
+
+bool requestClockSync() {
+  if (strlen(WIFI_SSID) == 0) return false;
+  syncRequested = true;
+  return true;
+}
+
+// Quiet background NTP: three retries (5, 15, 30 min) while unconfirmed, one
+// sync each night, and on request. Never touches the screen once the clock works.
 void serviceClockResync() {
+  static const uint32_t gapsMs[] = {5UL * 60000UL, 15UL * 60000UL, 30UL * 60000UL};
   static bool ntpStarted = false;
   static uint32_t startedMs = 0;
-  static uint32_t lastTryMs = 0;
+  static uint32_t lastEndMs = millis();
+  static uint8_t retries = 0;
+  static int32_t nightDone = 0;
   static bool hadClock = false;
-  if (debugSessionActive || strlen(WIFI_SSID) == 0 || (clockVerified && !clockResyncActive)) return;
+  static bool wasRetry = false;
+  static time_t before = 0;
+  if (debugSessionActive || strlen(WIFI_SSID) == 0) return;
   const uint32_t now = millis();
   if (!clockResyncActive) {
-    if (now - lastTryMs < 300000UL) return;
+    tm local{};
+    hadClock = getLocalTimeSafe(local);
+    const bool retry = !clockVerified && retries < 3 && now - lastEndMs >= gapsMs[retries];
+    const bool night = hadClock && local.tm_hour >= 1 && local.tm_hour < 4 && nightDone != makeDateKey(local) &&
+                       !isAlarmState() && timerMode == TimerMode::NONE && !settingsOpen;
+    if (!retry && !night && !syncRequested) return;
+    if (night) nightDone = makeDateKey(local);
+    wasRetry = retry;
+    syncRequested = false;
     clockResyncActive = true;
-    tm before{};
-    hadClock = getLocalTimeSafe(before);
     ntpStarted = false;
     startedMs = now;
-    WiFi.mode(WIFI_STA);
-    WiFi.setHostname(Config::WIFI_HOSTNAME);
-    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    before = time(nullptr);
+    if (WiFi.status() != WL_CONNECTED) {
+      WiFi.mode(WIFI_STA);
+      WiFi.setHostname(Config::WIFI_HOSTNAME);
+      WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    }
     return;
   }
   if (!ntpStarted && WiFi.status() == WL_CONNECTED) {
@@ -5079,13 +5209,14 @@ void serviceClockResync() {
   const bool synced = ntpStarted && sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED;
   if (!synced && now - startedMs < 30000UL) return;
   clockResyncActive = false;
-  lastTryMs = now;
+  lastEndMs = now;
+  if (wasRetry) ++retries;
   if (wifiAutoShutdown) wifiPowerOff();
   if (!synced) return;
   clockVerified = true;
   Serial.println("[clock] Background NTP sync succeeded.");
-  tm local{};
-  if (getLocalTimeSafe(local) && (!hadClock || saved.dateKey != static_cast<uint32_t>(makeDateKey(local)))) {
+  onClockCorrected(before);
+  if (!hadClock && !travelMode && !clockOnlyMode) {
     chooseStartScreen();
     wakeScreen();
   }
@@ -5145,6 +5276,8 @@ void setupHardware() {
 
   lcd.begin(16, 2);
   loadCustomCharacters();
+  // All LEDC timers on the S3 share one clock: RC_FAST also runs in light sleep.
+  if (!ledcSetClockSource(LEDC_USE_RC_FAST_CLK)) Serial.println("[pwm] RC_FAST clock not selected.");
   // Contrast is supplied by the external resistor circuit. Keep the legacy
   // PWM implementation available, but do not claim or drive this pin.
   pinMode(Config::LCD_CONTRAST, INPUT);
@@ -5220,6 +5353,7 @@ DiagnosticKey waitForDiagnosticKey(uint32_t timeoutMs) {
   if (diagnosticBitCount(stableMask) > 1) activeKey = DiagnosticKey::NONE;
 
   while (timeoutMs == 0 || static_cast<uint32_t>(millis() - started) < timeoutMs) {
+    feedWatchdog();
     const uint32_t now = millis();
     const uint8_t readingMask = diagnosticPressedMask();
 
@@ -5254,6 +5388,7 @@ void waitForDiagnosticButtonsReleased() {
     Serial.println("[test] A button is held. Release Y, Z and Ctrl before continuing.");
       warningShown = true;
     }
+    feedWatchdog();
     delay(10);
   }
   if (warningShown) delay(120);
@@ -5496,19 +5631,20 @@ void showBootDates() {
   delay(2500);
 }
 
-// No answer keeps the previous choice, so an unattended restart changes nothing.
-void askTravelModeAtBoot() {
+void loadNewSettings() {
   travelMode = preferencesReady && preferences.getBool("travel", false);
-  waitForDiagnosticButtonsReleased();
-  setLcdRows("Travel mode?", "Y=Yes Z=No");
-  Serial.println("[boot] Travel mode? Y=yes (no alarms), Z=no.");
-  const DiagnosticKey key = waitForDiagnosticKey(10000);
-  if (key == DiagnosticKey::D) setTravelMode(true);
-  else if (key == DiagnosticKey::C) {
-    travelMode = false;
-    if (preferencesReady) preferences.putBool("travel", false);
+  if (!preferencesReady) return;
+  dayEndMode = preferences.getUChar("day_end", DAY_END_ISLAMIC);
+  if (dayEndMode >= DAY_END_COUNT) dayEndMode = DAY_END_ISLAMIC;
+  clockScreenMode = preferences.getUChar("clk_screen", CLOCK_SCREEN_DIM);
+  if (clockScreenMode > CLOCK_SCREEN_OFF) clockScreenMode = CLOCK_SCREEN_DIM;
+  clockAutoEnd = preferences.getBool("clk_auto", false);
+  speakerVolumePercent = preferences.getUChar("volume", Config::SPEAKER_VOLUME_PERCENT);
+  if (speakerVolumePercent > 100) speakerVolumePercent = Config::SPEAKER_VOLUME_PERCENT;
+  uint8_t order[WAKE_STEPS];
+  if (preferences.getBytes("wake_order", order, sizeof(order)) == sizeof(order) && validWakeOrder(order)) {
+    memcpy(wakeOrder, order, sizeof(order));
   }
-  waitForDiagnosticButtonsReleased();
 }
 
 void setup() {
@@ -5539,17 +5675,10 @@ void setup() {
       ? preferences.getBool("lcd_pwm_mode", false) : false;
   if (savedLcdPowerPercent > 100) savedLcdPowerPercent = Config::LCD_BACKLIGHT_DEFAULT_PERCENT;
   lcdBacklightPercent = savedLcdPowerPercent;
-  // Apply the saved screen timeout before diagnostics and network setup so the
-  // startup UI cannot remain at an unconditional 15-second/default state.
-  const uint16_t savedTimeoutEarly = preferencesReady ? preferences.getUShort("lcd_idle_s", 15) : 15;
-  lcdTimeoutIndex = 1;
-  for (size_t i = 0; i < LCD_TIMEOUT_OPTION_COUNT; ++i) {
-    if (LCD_TIMEOUT_OPTIONS_S[i] == savedTimeoutEarly) {
-      lcdTimeoutIndex = i;
-      break;
-    }
+  const uint16_t savedTimeout = preferencesReady ? preferences.getUShort("lcd_idle_s", 15) : 15;
+  for (uint16_t option : LCD_TIMEOUT_OPTIONS_S) {
+    if (option == savedTimeout) lcdIdleTimeoutMs = option * 1000UL;
   }
-  lcdIdleTimeoutMs = static_cast<uint32_t>(LCD_TIMEOUT_OPTIONS_S[lcdTimeoutIndex]) * 1000UL;
   setupHardware();
   if (lcdBacklightPwmMode) setLcdBacklightMode(LcdBacklightMode::PWM);
   audioSafeguardEnabled = preferencesReady
@@ -5565,9 +5694,7 @@ void setup() {
   powerSave = preferencesReady ? preferences.getBool("powersave", true) : true;
   bigClockEnabled = preferencesReady ? preferences.getBool("bigclock", true) : true;
   loadDurations();
-
-  // Ask immediately after hardware initialization, before potentially slow Wi-Fi/NTP retries.
-  runStartupSystemTest();
+  loadNewSettings();
 
   const bool loaded = loadProgress();
   if (loaded) {
@@ -5576,14 +5703,12 @@ void setup() {
     captureInterruptedStep();
   }
   setupFilesystem();
+  startWatchdog(); // After a possible long filesystem format.
   initializeClockAndNetwork();
 
   showBootDates();
-  askTravelModeAtBoot();
   chooseStartScreen();
-
-  // Boot-time screen timeout picker uses the value loaded before diagnostics.
-  enableLcdTimeoutPicker();
+  lastUserActivityMs = millis();
 
   Serial.println("\nDaily Plan Assistant V4 firmware initialized.");
   Serial.printf("Touch buttons: Y=GPIO %u, Z=GPIO %u, Ctrl=GPIO %u (Ctrl+Z undo, Ctrl+Y redo, 5s torch)\n",
@@ -5600,10 +5725,12 @@ void setup() {
   Serial.println("[uart] Debug console ready at 115200 baud. Type HELP.");
   printUartHelp();
   printFeatureHelp();
+  printSettingHelp();
   Serial.print("> ");
 }
 
 void loop() {
+  feedWatchdog();
   serviceUartConsole();
   serviceAmplifierShutdown();
   const InputAction inputAction = readInputAction();
@@ -5620,8 +5747,7 @@ void loop() {
 
   if (!travelMode && !clockOnlyMode) {
   if (state == State::WAKE_ALARM) updateWakeAlarm();
-  else if (state == State::RELAX_ALARM || state == State::POMO_ALARM ||
-           state == State::CALL_ALARM || state == State::GYM_ALARM) runAlarmPattern();
+  else if (historyStateIsRoutineAlarm(state)) serviceRoutineAlarm();
   updateTimer();
   }
   serviceClockResync();
@@ -5630,6 +5756,8 @@ void loop() {
   updateFlashlight();
   serviceBacklightIdle();
   serviceMenuTimeout();
+  serviceSettingsMenu();
+  serviceDone();
   serviceLcdNotice();
   servicePanel();
   refreshDisplayIfNeeded();
@@ -5646,7 +5774,7 @@ void loop() {
   if (travelMode || clockOnlyMode || state == State::SLEEP_SCREEN || state == State::START_PROMPT || state == State::RESUME_PROMPT) {
     if (!wakeAlarmActive && !debugRelayPulseActive && !flashlightActive) {
       wakeLight(false);
-      if (!debugToneActive && !debugDididiActive) speakerStop();
+      if (!debugToneActive && !debugDididiActive && !musicTestActive) speakerStop();
     }
   }
 

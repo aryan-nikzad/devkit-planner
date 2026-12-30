@@ -186,7 +186,7 @@ void printDayPlan(int32_t dateKey) {
   PrayerDay prayer{};
   tm local{};
   const bool clockOk = getLocalTimeSafe(local);
-  const bool today = clockOk && makeDateKey(local) == dateKey;
+  const bool today = clockOk && workingDateKey(local) == dateKey;
   const bool havePrayer = today ? prayerTimes.find(dateKey, prayer) : prayerTimes.compute(dateKey, prayer);
   const int wday = weekdayOf(dateKey);
   tm weekday{};
@@ -213,9 +213,9 @@ void printDayPlan(int32_t dateKey) {
   const int early = fajr - Config::START_BEFORE_FAJR;
   dayLine({early, early}, "Start window: press Y to begin your day");
   dayLine({fajr, fajr}, "Fajr azan. RING only if you have not started:");
-  Serial.printf("               screen %s, light %s, blink %s, beeps %s, melody %s, stops %s\n",
-                hm(fajr).c_str(), hm(fajr + 5).c_str(), hm(fajr + 10).c_str(), hm(fajr + 15).c_str(),
-                hm(fajr + 20).c_str(), hm(fajr + 25).c_str());
+  Serial.print("              ");
+  for (uint8_t i = 0; i < 5; ++i) Serial.printf(" %s %s,", WAKE_NAMES[wakeOrder[i]], hm(fajr + 5 * i).c_str());
+  Serial.printf(" stops %s\n", hm(fajr + 25).c_str());
 
   // Assume you start when Fajr arrives.
   Span t{fajr, fajr};
@@ -395,6 +395,7 @@ uint8_t suggestedMethod(const char *country) {
 // ---- Applying a new place or method -----------------------------------------
 void applyPlace(const Place &place) {
   prayerTimes.setPlace(place, preferences);
+  clearDayEndCache();
   lastTimerDisplayMs = 0;
   tm local{};
   PrayerDay day{};
@@ -444,6 +445,7 @@ void sendYearCsv(int year) {
       int32_t key = 0;
       PrayerDay day{};
       if (!parseDateArgument(text, key)) continue; // e.g. 30 February
+      feedWatchdog();
       if (!(Config::USE_PREMADE_CSV ? prayerTimes.find(key, day) : prayerTimes.compute(key, day))) continue;
       Serial.printf("%s,%s,%s,%s,%s,%s,%s\n", text, hm(day.fajrMinute).c_str(), hm(day.sunriseMinute).c_str(),
                     hm(day.dhuhrMinute).c_str(), hm(day.asrMinute).c_str(), hm(day.maghribMinute).c_str(),
@@ -719,6 +721,18 @@ void serviceFeatures() {
   static uint32_t lastMs = 0;
   if (menuPage != 0 && millis() - lastUartInputMs > 5UL * 60UL * 1000UL) closeMenu();
   serviceTravelScreen();
+  // Clock-only mode may end by itself 30 minutes before Fajr.
+  static bool nearFajr = true;
+  tm clock{};
+  int32_t toFajr = 0;
+  if (getLocalTimeSafe(clock) && secondsToNextFajr(clock, toFajr)) {
+    const bool near = toFajr <= Config::START_BEFORE_FAJR * 60L || wakeElapsedSeconds(clock) >= 0;
+    if (near && !nearFajr && clockOnlyMode && clockAutoEnd) {
+      setClockOnly(false);
+      wakeScreen();
+    }
+    nearFajr = near;
+  }
   if (millis() - lastMs < 2000) return;
   lastMs = millis();
   recordToday();

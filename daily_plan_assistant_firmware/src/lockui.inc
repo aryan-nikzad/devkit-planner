@@ -100,11 +100,12 @@ void setClockOnly(bool enabled) {
   } else {
     // Timers continue where they stopped.
     if (timerMode != TimerMode::NONE) timerStartMs += millis() - clockOnlySinceMs;
+    routineAlarmStartMs += millis() - clockOnlySinceMs;
     // Relaxation still may not run past its daily end time (16:20).
     tm local{};
     if (state == State::RELAX_TIMER && getLocalTimeSafe(local)) {
-      const uint32_t now = secondsSinceLocalMidnight(local);
-      const uint32_t end = Config::RELAXATION_CUTOFF * 60UL;
+      const int32_t now = routineSeconds(local);
+      const int32_t end = Config::RELAXATION_CUTOFF * 60L;
       const uint64_t latest = scaledElapsedMs(timerStartMs) + (now < end ? (end - now) * 1000ULL : 0);
       if (timerDurationMs > latest) timerDurationMs = static_cast<decltype(timerDurationMs)>(latest);
     }
@@ -319,7 +320,7 @@ void servicePanel() {
   if (!screenVisible()) clearPanelViews();
 
   Panel wanted = PANEL_NONE;
-  if (!isAlarmState() && !lcdTimeoutPickerActive && !historyPromptActive && screenVisible()) {
+  if (!isAlarmState() && !settingsOpen && doneUntilMs == 0 && !historyPromptActive && screenVisible()) {
     if (pads.active && pads.count > 0 && !pads.done) wanted = PANEL_KEYS;
     else if (timeIsAhead(panelTextUntilMs)) wanted = PANEL_TEXT;
     else if (clockOnlyMode) wanted = PANEL_CLOCK;
