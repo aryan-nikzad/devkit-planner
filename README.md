@@ -18,6 +18,7 @@ It does not track what you actually do. It asks, you confirm, and it moves on. I
 - **Prayer times offline:** calculated on the device for your chosen city, with time zone and daylight saving.
 - **Flexible day end:** Islamic midnight (default), 00:00, 2 hours before Fajr, or two thirds of the night.
 - **MP3 playback** from the internal filesystem, plus a torch through the wake-light relay.
+- **PC speaker mode:** the device becomes a USB speaker for your computer, with no driver or script.
 - **Settings menu** on the device, and a full serial console.
 - **Power saving:** light sleep with the screen off or dimmed, and a clock-only mode.
 - **Recovery:** saves progress, has a watchdog, and resumes after a restart.
@@ -69,7 +70,8 @@ pio device monitor     # serial console, 115200
 - Put your Wi-Fi name and password in `include/secrets.h`. **Never publish real credentials.** Without them, you set the clock by hand.
 - Put your track at `data/music.mp3` (128 kbit/s, about 5 MB at most is recommended). If it is missing, the alarm beeps instead.
 - The default city is Shahr-e Kord, Iran. Change it with `city Berlin, DE` or in the settings menu.
-- `uploadfs` replaces the whole filesystem. Settings and progress are kept, and generated prayer files are rebuilt.
+- `uploadfs` replaces the whole filesystem, including your plan file (run `device.py plan push` again). Settings and progress are kept, and generated prayer files are rebuilt.
+- Upgrading from a version without the plan file needs `uploadfs` once, because the partition table changed.
 
 ## Controls
 
@@ -87,6 +89,18 @@ Pads under the screen, left to right: **Ctrl, Z, Y**.
 | Hold Ctrl, tap Y three times | Clock-only mode |
 | Hold Z + Y for 3 s | Always dim |
 | Hold all three for 3 s | No sleep |
+
+## Your day is a file
+
+What is in the day (times, activities, steps, screen text) is `daily_plan_assistant_firmware/plan/plan.json`. Edit it and run `tools/device.py plan push`; no rebuild. The [guide](daily_plan_assistant_firmware/plan/README.md) is written so an AI agent can make the change without reading code. The same tool replaces the music.
+
+## PC speaker mode
+
+Unlock, hold Ctrl+Z for 5 s, then **System > PC speaker**. The device restarts and the computer sees a sound card called *Daily Plan Speaker* (choose it as the output device). **The serial port is gone while in this mode.**
+
+To leave, use the same menu item. A press of the reset button or a power cycle also returns to normal mode.
+
+**Spk alarms** (same menu group) decides what happens to your day meanwhile: on (default), alarms ring as usual and interrupt the PC audio; off, the routine is paused. Details are in the [manual](daily_plan_assistant_firmware/README.md#pc-speaker-mode).
 
 ## Serial console
 
@@ -130,22 +144,3 @@ Project code is under the [MIT License](LICENSE). Bundled third-party code keeps
 - [minimp3](https://github.com/lieff/minimp3): CC0
 
 Any music file is not covered by the MIT License; check that you have the right to share it.
-
-
-## Credits & Acknowledgements
-
-### Music & Lyrics
-- **Lyrics:** Created with assistance from OpenAI ChatGPT.
-- **Music and vocals:** Generated using Mureka AI.
-- **Attribution:** Generated with Mureka.
-
-### Development
-- **Code:** Developed with assistance from OpenAI ChatGPT and Anthropic Claude Sonnet 5.6.
-
-### City Database
-- **Dataset:** [World Cities](https://github.com/joelacus/world-cities) by Joelacus.
-- **Data:** Worldwide cities and populated places with a population threshold of 15,000.
-- **Original data sources:** GeoNames and other supplementary geographical data providers.
-- **License:** [Creative Commons Attribution 4.0 International (CC BY 4.0)](https://creativecommons.org/licenses/by/4.0/).
-
-The project uses this dataset under its applicable open-data license. All respective authors and data providers retain their applicable rights.

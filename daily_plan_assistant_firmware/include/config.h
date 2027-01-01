@@ -105,21 +105,7 @@ constexpr uint32_t NTP_GROUP_TIMEOUT_MS = 6000;
 constexpr char WIFI_HOSTNAME[] = "daily-plan-assistant";
 
 
-// Daily schedule, in minutes after midnight.
-constexpr uint16_t WORK_CUTOFF = 16 * 60 + 5;
-constexpr uint16_t RELAXATION_CUTOFF = 16 * 60 + 20;
-constexpr uint16_t FLOW_B_START = 16 * 60 + 20;
-constexpr uint16_t FLOW_C_START = 18 * 60 + 30;
-constexpr uint16_t GYM_GATE = 16 * 60 + 30;
-constexpr uint16_t HOME_TRIP_MINUTES = 30;
-constexpr uint16_t START_BEFORE_FAJR = 30;
-constexpr uint16_t RELAXATION_MINUTES = 90;
-constexpr uint16_t POMODORO_MINUTES = 25;
-constexpr uint16_t SHORT_BREAK_MINUTES = 5;
-constexpr uint16_t LONG_BREAK_MINUTES = 25;
-constexpr uint16_t CALL_LIMIT = 2;
-constexpr uint16_t CALL_MINUTES = 25;
-constexpr uint16_t MEAL_RECOMMENDED_MINUTES = 25;
+// Times, durations and activities of the day are data: see plan/README.md.
 constexpr uint16_t WAKE_STAGE_MINUTES = 5;
 constexpr uint8_t DAY_LOG_SIZE = 10; // Dates on which the device was used.
 

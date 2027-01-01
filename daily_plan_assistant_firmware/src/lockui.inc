@@ -81,8 +81,28 @@ void endPersistentClock() {
   lcdPeekStartMs = millis(); // Show the new screen for a normal glance.
 }
 
+// Timers continue where they stopped (clock-only, or speaker mode without alarms).
+void resumePausedRoutine(uint32_t pausedSinceMs) {
+  if (timerMode != TimerMode::NONE) timerStartMs += millis() - pausedSinceMs;
+  routineAlarmStartMs += millis() - pausedSinceMs;
+  // Relaxation still may not run past its daily end time (16:20).
+  tm local{};
+  if (state == State::RELAX_TIMER && getLocalTimeSafe(local)) {
+    const int32_t now = routineSeconds(local);
+    const int32_t end = relaxationCutoff() * 60L;
+    const uint64_t latest = scaledElapsedMs(timerStartMs) + (now < end ? (end - now) * 1000ULL : 0);
+    if (timerDurationMs > latest) timerDurationMs = static_cast<decltype(timerDurationMs)>(latest);
+  }
+  timerLastRenderedMinute = UINT32_MAX;
+  lastTimerDisplayMs = 0;
+}
+
 void setClockOnly(bool enabled) {
   if (enabled == clockOnlyMode) return;
+  if (enabled && speakerMode) {
+    showLcdNotice("Exit speaker", "mode first");
+    return;
+  }
   persistentClock = false;
   clearPanelViews();
   dismissOverlays();
@@ -98,19 +118,7 @@ void setClockOnly(bool enabled) {
     panelMessage("Clock only mode", "No alarms now!");
     Serial.println("[clock-only] ON: the routine is paused and nothing rings. Ctrl+Y+Y+Y exits.");
   } else {
-    // Timers continue where they stopped.
-    if (timerMode != TimerMode::NONE) timerStartMs += millis() - clockOnlySinceMs;
-    routineAlarmStartMs += millis() - clockOnlySinceMs;
-    // Relaxation still may not run past its daily end time (16:20).
-    tm local{};
-    if (state == State::RELAX_TIMER && getLocalTimeSafe(local)) {
-      const int32_t now = routineSeconds(local);
-      const int32_t end = Config::RELAXATION_CUTOFF * 60L;
-      const uint64_t latest = scaledElapsedMs(timerStartMs) + (now < end ? (end - now) * 1000ULL : 0);
-      if (timerDurationMs > latest) timerDurationMs = static_cast<decltype(timerDurationMs)>(latest);
-    }
-    timerLastRenderedMinute = UINT32_MAX;
-    lastTimerDisplayMs = 0;
+    resumePausedRoutine(clockOnlySinceMs);
     Serial.println("[clock-only] OFF: routine continues.");
     showLcdNotice("Clock mode off", "Routine is on");
   }
@@ -262,6 +270,8 @@ void drawRows(const uint8_t rows[2][16]) {
     for (uint8_t c = 0; c < 16; ++c) lcd.write(rows[r][c]);
   }
   memcpy(drawnRows, rows, sizeof(drawnRows));
+  memcpy(screenRows, rows, sizeof(screenRows));
+  screenRowsValid = true;
   drawnValid = true;
 }
 

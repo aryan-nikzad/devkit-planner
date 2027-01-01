@@ -9,12 +9,12 @@ enum Item : uint8_t {
   IT_VOLUME, IT_ORDER, IT_ORDER_RESET, IT_MUSIC, IT_GUARD,
   IT_RISE, IT_RISE_MIN, IT_RISE_MAX, IT_RISE_TIME, IT_SOFT,
   IT_DAYEND, IT_TRAVEL,
-  IT_SELFTEST, IT_LSLEEP, IT_PSAVE, IT_WIFI
+  IT_SPEAKER, IT_SPK_ALARMS, IT_PLAN_RESET, IT_SELFTEST, IT_LSLEEP, IT_PSAVE, IT_WIFI
 };
 struct Group { const char *name; uint8_t first; uint8_t count; };
 const Group GROUPS[] = {{"Screen", IT_TIMEOUT, 5}, {"Clock", IT_TIME, 3}, {"Clock only", IT_CO_START, 3},
                         {"Alarms", IT_VOLUME, 5},
-                        {"Soft audio", IT_RISE, 5}, {"Day", IT_DAYEND, 2}, {"System", IT_SELFTEST, 4}};
+                        {"Soft audio", IT_RISE, 5}, {"Day", IT_DAYEND, 2}, {"System", IT_SPEAKER, 7}};
 constexpr uint8_t GROUP_COUNT = sizeof(GROUPS) / sizeof(GROUPS[0]);
 // At most 11 characters, so "name 3/5" and "name EDIT" always fit.
 const char *const ITEM_NAMES[] = {
@@ -24,7 +24,7 @@ const char *const ITEM_NAMES[] = {
   "Volume", "Wake order", "Reset order", "Music test", "Night guard",
   "Alarm rise", "Rise from", "Rise to", "Rise time", "Soft start",
   "Day ends", "Travel mode",
-  "Self test", "Light sleep", "Power save", "WiFi"};
+  "PC speaker", "Spk alarms", "Reset plan", "Self test", "Light sleep", "Power save", "WiFi"};
 
 const uint8_t BRIGHT_OPTIONS[] = {10, 20, 40, 60, 80, 100};
 const uint8_t VOLUME_OPTIONS[] = {0, 5, 10, 20, 25, 30, 40, 50, 60, 80, 100};
@@ -177,7 +177,7 @@ int optionCount(uint8_t item) {
     case IT_RISE_TIME: return sizeof(RISE_TIMES) / sizeof(RISE_TIMES[0]);
     case IT_RISE: case IT_SOFT:
     case IT_BIG: case IT_DIM: case IT_LED: case IT_CO_AUTO: case IT_GUARD:
-    case IT_TRAVEL: case IT_LSLEEP: case IT_PSAVE: case IT_WIFI: return 2;
+    case IT_TRAVEL: case IT_LSLEEP: case IT_PSAVE: case IT_WIFI: case IT_SPK_ALARMS: return 2;
     default: return 0; // An action.
   }
 }
@@ -211,6 +211,7 @@ int currentOption(uint8_t item) {
     case IT_LSLEEP: return lightSleepEnabled;
     case IT_PSAVE: return powerSave;
     case IT_WIFI: return !wifiAutoShutdown;
+    case IT_SPK_ALARMS: return speakerAlarms;
     case IT_CITY:
       for (int i = 0; i < optionCount(IT_CITY); ++i) {
         if (strcmp(CITY_CHOICES[i].name, prayerTimes.place().city) == 0) return i;
@@ -274,6 +275,7 @@ void applyOption(uint8_t item, int i) {
       if (powerSave != (i == 1)) { powerSave = i; if (preferencesReady) preferences.putBool("powersave", i); }
       break;
     case IT_WIFI: if (wifiAutoShutdown != (i == 0)) setWifiAutoShutdown(i == 0); break;
+    case IT_SPK_ALARMS: setSpeakerAlarms(i == 1); break;
   }
 }
 
@@ -313,6 +315,7 @@ void drawMenu() {
       }
     } else if (item == IT_ORDER) second = "Y = change";
     else if (item == IT_MUSIC) second = musicTestActive ? "Y = stop" : "Y = play";
+    else if (item == IT_SPEAKER) second = speakerMode ? "Y = exit" : "Y = start";
     else if (optionCount(item) == 0) second = "Y = run";
     else second = optionLabel(item, currentOption(item));
   } else if (menu.level == EDIT_VALUE) {
@@ -363,12 +366,16 @@ void closeSettingsMenu() {
 
 void runSelfTest() {
   closeSettingsMenu();
+  releasePcAudio(); // The test drives the pin and the relay itself.
   const String first = lcdLines[0], second = lcdLines[1], message = currentMessage;
   runStartupSystemTest();
   currentMessage = message;
   setLcdRows(first, second);
   lockInput();
 }
+
+uint32_t planResetArmedMs = 0;
+bool resetDayPlan();
 
 void menuSelect() {
   const Group &group = GROUPS[menu.group];
@@ -428,6 +435,22 @@ void menuSelect() {
       if (musicTestActive) speakerStop();
       else if (!startMusicTest()) { writeLcd("Cannot play", "music.mp3"); menu.flashUntilMs = millis() + 1500; }
       break;
+    case IT_SPEAKER:
+      closeSettingsMenu();
+      if (speakerMode) exitSpeakerMode();
+      else enterSpeakerMode();
+      break;
+    case IT_PLAN_RESET: // Two presses of Y, so it cannot happen by accident.
+      if (planResetArmedMs != 0 && millis() - planResetArmedMs < 6000) {
+        planResetArmedMs = 0;
+        if (resetDayPlan()) flashSaved("Default plan");
+        else { writeLcd("Cannot write", "the plan file"); menu.flashUntilMs = millis() + 1500; }
+      } else {
+        planResetArmedMs = millis() | 1;
+        writeLcd("Reset the plan?", "Y again = yes");
+        menu.flashUntilMs = millis() + 5000;
+      }
+      break;
     case IT_SELFTEST: runSelfTest(); break;
   }
 }
@@ -444,6 +467,7 @@ void stepOrderChoice() {
 }
 
 void menuNext() {
+  planResetArmedMs = 0;
   const Group &group = GROUPS[menu.group];
   if (menu.level == AT_GROUPS) menu.group = (menu.group + 1) % GROUP_COUNT;
   else if (menu.level == AT_ITEMS) {
@@ -462,6 +486,7 @@ void menuNext() {
 }
 
 void menuBack() {
+  planResetArmedMs = 0;
   if (menu.level == AT_GROUPS) { closeSettingsMenu(); return; }
   if (menu.level == AT_ITEMS) { if (musicTestActive) speakerStop(); menu.level = AT_GROUPS; }
   else if (menu.level == EDIT_VALUE) menu.level = AT_ITEMS;
@@ -553,6 +578,9 @@ bool handleSettingCommand(const String &lower) {
   } else if (lower == "softstart" || lower == "softstart on" || lower == "softstart off") {
     if (lower != "softstart") setSoftStart(lower.endsWith("on"));
     Serial.printf("Soft start/stop: %s\n", softStartEnabled ? "ON" : "off");
+  } else if (lower == "speaker alarms" || lower == "speaker alarms on" || lower == "speaker alarms off") {
+    if (lower != "speaker alarms") setSpeakerAlarms(lower.endsWith("on"));
+    Serial.printf("Speaker alarms: %s  (PC speaker mode: Settings > System)\n", speakerAlarms ? "ON" : "off");
   } else if (lower == "dayend" || lower.startsWith("dayend ")) {
     const int mode = nameIndex(lower.substring(7), DAYEND_NAMES, DAY_END_COUNT);
     if (lower.length() > 7 && mode >= 0) setDayEnd(mode);
@@ -606,6 +634,8 @@ void printSettingHelp() {
   Serial.println("dayend [islamic|00:00|fajr-2h|two-thirds]");
   Serial.println("clockonly on|off | clockmode [dim|on|off] | clockauto [on|off]");
   Serial.println("wake order [5 steps | reset]");
-  Serial.println("music | music play | music stop");
+  Serial.println("music | music play | music stop | music info");
+  Serial.println("plan | plan get | plan reset    Daily plan; send files with tools/device.py");
+  Serial.println("speaker alarms [on|off]      Alarms and routine in PC speaker mode");
   Serial.println("rise [on|off] | rise <min%> <max%> <seconds> | softstart [on|off]");
 }

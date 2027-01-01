@@ -1,0 +1,138 @@
+{
+  "_help": "YOUR daily plan. Edit this file, then: tools/device.py plan push. Rules: plan/README.md",
+  "version": 1,
+
+  "times": {
+    "wake": "fajr",
+    "start_from": "wake-30",
+    "work_end": "16:05",
+    "relax_end": "16:20",
+    "afternoon": "16:20",
+    "gate": "16:30",
+    "evening": "18:30"
+  },
+
+  "minutes": {
+    "relax": 90, "work": 25, "session": 25, "short_break": 5, "long_break": 25,
+    "long_break_every": 4, "meal": 25, "call": 25, "call_break": 5, "home_trip": 30
+  },
+
+  "blocks": {
+    "shower": true, "relax": true, "organize": true, "masterplan": true,
+    "work": true, "lunch": true, "call": true, "dinner": true
+  },
+
+  "call": { "who": "her", "limit": 2 },
+
+  "activities": [
+    { "id": "gym", "name": "GYM", "sport": true,
+      "wear": ["Put on gym suit", "Y when finished"],
+      "ask_clothes": ["Gym clothes on?", "Y=Yes Z=Change"],
+      "change": ["Change into gym", "Y when finished"],
+      "go": ["Go to grass park", "Y on arrival"],
+      "enter": ["Enter the gym", "Y when you start"],
+      "doing": ["Do your workout", ""],
+      "done": ["Gym set finished", "Y = Start break"] },
+    { "id": "library", "name": "LIBRARY", "sport": false,
+      "wear": ["Dress to go out", "Y when finished"],
+      "go": ["Go to library", "Y on arrival"],
+      "enter": ["Enter library", "Y when you start"],
+      "doing": ["Read your book", ""],
+      "done": ["Reading finished", "Y = Start break"] }
+  ],
+
+  "week": {
+    "sat": "library", "sun": "library", "mon": "gym", "tue": "library",
+    "wed": "library", "thu": "gym", "fri": "gym"
+  },
+
+  "lists": {
+    "morning": [],
+    "before_work": [],
+    "evening": [],
+    "bedtime": [
+      { "text": ["Shut down PC", "Y when finished"], "name": "Shut down PC" },
+      { "text": ["Drink water", "Rinse + brush; Y"], "name": "Water + teeth" },
+      { "text": ["Use the bathroom", "Y when finished"], "name": "Bathroom" },
+      { "text": ["Make your bed", "Y when finished"], "name": "Make bed" },
+      { "text": ["Plug in device", "Y when finished"], "name": "Plug in device" },
+      { "text": ["Turn off lights", "Y when finished"], "name": "Lights off" }
+    ]
+  },
+
+  "screens": {
+    "sleeping": ["Sleep until Fajr", "{left}"],
+    "start_soon": ["Fajr in {min} min", "Y = Start day"],
+    "start": ["Ready to start?", "Y = Start day"],
+    "wake_alarm": ["Wake up now!", "Y stops alarm"],
+
+    "shower": ["Take a shower", "Y when finished", "Shower"],
+    "dress_out": ["Dress to go out", "Bath + wudu; Y", "Dress + wudu"],
+    "dress_sport": ["{wear}", "Bath + wudu; Y"],
+    "wait_fajr": ["Waiting for Fajr", "{min} min remaining"],
+    "pray_fajr": ["Pray Fajr now", "Y when finished", "Fajr prayer"],
+    "pray_dhuhr": ["Pray Dhuhr, Asr", "Y when finished", "Prayer"],
+    "pray_maghrib": ["Maghrib + Isha", "Y when finished", "Prayer"],
+    "to_nature": ["Go to the grass", "Y when at grass", "Go to grass"],
+    "relax": ["Relax outside", "{min} min remaining", "Relaxation"],
+    "relax_done": ["Relaxation done", "Y = Continue", "Relaxation"],
+    "return_home": ["Return home", "Y when changed", "Return home"],
+
+    "organize_ask": ["Tidy your room?", "Y=Yes Z=No"],
+    "organize_start": ["Tidy room now", "Y when started"],
+    "organizing": ["Tidy your room", "{min} min remaining"],
+    "mp_have": ["Have life plan?", "Y=Review Z=Make"],
+    "mp_goal": ["Goal still true?", "Y=Yes Z=Rewrite"],
+    "mp_edit_stages": ["Edit time plan?", "Y=Yes Z=No"],
+    "mp_stage_current": ["Current stage?", "Y=Yes Z=Done"],
+    "mp_stage_done": ["Add DONE beside", "Mark new; Y=Done", "Mark stage done"],
+    "mp_steps_ok": ["Key steps OK?", "Y=Yes Z=Update"],
+    "mp_write_steps": ["Write key steps", "Y when finished", "Write key steps"],
+    "mp_step_current": ["Current step?", "Y=Yes Z=Done"],
+    "mp_step_done": ["Add DONE beside", "Mark new; Y=Done", "Mark step done"],
+    "mp_tasks_ok": ["Task list ready?", "Y=Yes Z=Write"],
+    "mp_write_tasks": ["Write task list", "Y when finished", "Write task list"],
+    "mp_pen": ["Get pen + paper", "Y when ready", "Get pen + paper"],
+    "mp_title": ["Write MASTERPLAN", "Y when finished", "Plan title"],
+    "mp_main_goal": ["Write main goal", "Y when finished", "Write main goal"],
+    "mp_stages": ["List time stages", "Y when finished", "List time stages"],
+    "mp_mark_stage": ["Mark this stage", "Y when finished", "Mark stage"],
+    "mp_key_steps": ["Write key steps", "Y when finished", "Write key steps"],
+    "mp_mark_step": ["Mark this step", "Y when finished", "Mark key step"],
+    "mp_task_list": ["Write task list", "Y when finished", "Write task list"],
+    "mp_ready": ["Plan is ready!", "Y = Continue", "Plan is ready"],
+    "mp_wall_1": ["Post goals + map", "Y when finished", "Wall paper 1"],
+    "mp_wall_2": ["Post stage steps", "Y when finished", "Wall paper 2"],
+    "mp_wall_3": ["Post task list", "Y when finished", "Wall paper 3"],
+
+    "work_start": ["Start your work", "Y when you start"],
+    "work": ["Focus on work", "{min} min remaining", "Work session"],
+    "work_over": ["Work is finished", "Next: {next}"],
+    "work_alarm": ["Work block done", "Y = Start break", "Work session"],
+    "break": ["Take a break", "{min} min remaining", "Work break"],
+
+    "lunch_ask": ["Eat lunch now?", "Y=Yes Z=No"],
+    "dinner_ask": ["Hungry now?", "Y=Yes Z=No"],
+    "food_ready": ["Food ready?", "Y=Yes Z=Cook"],
+    "lunch_start": ["Start eating now", "Y = Started"],
+    "dinner_start": ["Start dinner now", "Y = Started"],
+    "lunch_cook": ["Cook lunch", "{progress}", "Cook lunch"],
+    "lunch_eat": ["Eat lunch", "{progress}", "Eat lunch"],
+    "dinner_cook": ["Cook dinner", "{progress}", "Cook dinner"],
+    "dinner_eat": ["Eat dinner", "{progress}", "Eat dinner"],
+
+    "ask_home": ["Are you at home?", "Y=Home Z=Outside"],
+    "bathroom": ["Go to bathroom", "Y when finished", "Bathroom"],
+    "wait_gate": ["Wait until {gate}", "Now: {now}"],
+    "call_ask": ["Call {who} today?", "Y=Yes Z=No"],
+    "call_again": ["Call {who} again?", "Y=Yes Z=No"],
+    "call": ["Phone call", "{min} min remaining", "Phone call"],
+    "call_break": ["Call break", "Y=end call; wait", "Phone call"],
+    "call_alarm": ["End the call now", "Y stops alarm", "Phone call"],
+    "continue_ask": ["Another session?", "Y=Yes Z=No"],
+    "back_home": ["Go home, change", "Y when finished", "Home + change"],
+    "go_home": ["Go home now", "Y when home", "Go home"],
+    "can_pray": ["Can you pray?", "Y=Pray Z=Ghusl"],
+    "wait_prayer": ["Wait for prayer", "Prayer in {min} min"]
+  }
+}

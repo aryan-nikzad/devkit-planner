@@ -52,6 +52,9 @@ int32_t dayEndOffset(int32_t key) {
     else if (dayEndMode == DAY_END_FAJR_2H) offset = fajr - 120;
     else offset = sunset + (fajr - sunset) * 2 / 3;
   }
+  // The day must be over before the next morning can begin.
+  const int32_t next_ = addDays(key, 1);
+  offset = std::min<int32_t>(offset, 1440 + wakeMinute(next_) - startLeadMinutes(next_));
   dayEndCache[dayEndCacheNext] = {key, offset};
   dayEndCacheNext = (dayEndCacheNext + 1) % 3;
   return offset;
@@ -87,30 +90,29 @@ int32_t routineMinute(const tm &local) {
 
 tm routineDate(const tm &local) { return noonOf(workingDateKey(local)); }
 
-bool secondsToNextFajr(const tm &local, int32_t &seconds) {
+// Until the plan's wake-up time (Fajr unless the plan says otherwise).
+bool secondsToNextWake(const tm &local, int32_t &seconds) {
   const int32_t today = makeDateKey(local);
   const int32_t now = local.tm_hour * 3600L + local.tm_min * 60L + local.tm_sec;
   PrayerDay day{};
   if (!prayerFor(today, day)) return false;
-  seconds = day.fajrMinute * 60L - now;
-  if (seconds <= 0) {
-    if (!prayerFor(addDays(today, 1), day)) return false;
-    seconds = day.fajrMinute * 60L - now + 86400L;
-  }
+  seconds = wakeMinute(today) * 60L - now;
+  if (seconds <= 0) seconds = wakeMinute(addDays(today, 1)) * 60L - now + 86400L;
   return true;
 }
 
-// Seconds since Fajr while the wake alarm window is open, otherwise -1.
+// Seconds since the wake-up time while the wake alarm window is open, otherwise -1.
 int32_t wakeElapsedSeconds(const tm &local) {
   PrayerDay day{};
   if (!prayerFor(makeDateKey(local), day)) return -1;
-  const int32_t elapsed = local.tm_hour * 3600L + local.tm_min * 60L + local.tm_sec - day.fajrMinute * 60L;
+  const int32_t elapsed = local.tm_hour * 3600L + local.tm_min * 60L + local.tm_sec - wakeMinute(makeDateKey(local)) * 60L;
   return elapsed >= 0 && elapsed < WAKE_WINDOW_S ? elapsed : -1;
 }
 
 bool isSleepRoutineState(State s) {
   if (s == State::PRAYER_PROMPT) s = prayerReturnState;
-  return (s >= State::SLEEP_STEP_1 && s <= State::FINAL_PRAYER_WAIT);
+  return (s >= State::SLEEP_STEP_1 && s <= State::FINAL_PRAYER_WAIT) ||
+         (s == State::CHECKLIST && listId == PlanData::L_BEDTIME);
 }
 
 // True when the loaded day is over. Only moves forward: one reset per night.
@@ -121,7 +123,7 @@ bool dayShouldReset(const tm &local, State current, uint32_t routineSinceEpoch) 
   if (ahead == 1 && isSleepRoutineState(current)) {
     int32_t toFajr = 0;
     const int32_t inRoutine = static_cast<int32_t>(nowEpoch() - static_cast<time_t>(routineSinceEpoch));
-    if (secondsToNextFajr(local, toFajr) && toFajr >= 3600 && inRoutine <= 3600) return false;
+    if (secondsToNextWake(local, toFajr) && toFajr >= 3600 && inRoutine <= 3600) return false;
   }
   return true;
 }

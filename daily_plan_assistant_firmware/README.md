@@ -2,7 +2,9 @@
 
 ## Prayer times, places and your day
 
-**Install:** build and `upload` as usual. No `uploadfs` is needed: the city list is part of the firmware and prayer files are created on the device.
+**Install:** build and `upload` as usual. The city list is part of the firmware and prayer files are created on the device.
+
+**Coming from a version without the plan file:** run `upload` and then `uploadfs` once. The partition table changed, so the filesystem starts empty and needs the music again. Settings and progress are kept.
 
 Open the serial monitor (115200). If the screen is locked and nothing answers, keep USB connected to the computer and press a pad once.
 
@@ -26,6 +28,20 @@ Open the serial monitor (115200). If the screen is locked and nothing answers, k
 - Regenerate the city table on a PC with `tools/make_cities.py` (city CSV columns: country,state,county,name,lat,lng).
 - The locked screen and clock are described below.
 - Saved in flash: today's progress, place, settings and the 10 dates. Undo/redo history stays in RAM.
+
+## Daily plan file
+
+Times, durations, activities per weekday, extra steps and screen texts are in one JSON file that you send over USB, without rebuilding: see [plan/README.md](plan/README.md). It is kept as `/plan.json` on the device. The firmware holds a factory copy, used when the file is missing or invalid.
+
+| Serial command | Does |
+|---|---|
+| `plan` | Which plan is active, and why a file was rejected |
+| `plan get`, `plan factory` | Print the device's plan, or the built-in one |
+| `plan reset` | Restore the built-in plan (also Settings > System > Reset plan) |
+| `plan put`, `music put` | Used by `tools/device.py` to send files |
+| `music info` | Size of the music and free space |
+
+Times in the rest of this manual (16:05, 16:30, gym days and so on) are the defaults.
 
 ## Power saving
 
@@ -77,7 +93,7 @@ Firmware for the V4 Daily Plan Assistant on an ESP32-S3-WROOM-1-N16R8 board.
 | LCD backlight | 5 | Active LOW. Direct on at 100 %; 36 kHz 8-bit PWM (RC_FAST clock) for dimming |
 | LCD contrast | 4 | Unused; set by the external resistor |
 | Button Y / Z / Ctrl | 12 / 13 / 14 | TTP223, HIGH while touched |
-| Audio to amplifier AUX | 1 | LEDC tones, PDM for music |
+| Audio to amplifier AUX | 1 | LEDC tones, PDM for music and PC audio |
 | Amplifier relay | 2 | Active LOW; on before audio; cut at once when audio is stopped |
 | Wake light relay | 42 | Active LOW |
 
@@ -91,7 +107,40 @@ GPIO 1 is the PWM audio output and may be high-impedance during the ESP32-S3 res
 
 The display is a physical 16-column × 2-row HD44780. Character size is fixed by the LCD hardware; the firmware cannot enlarge the font while retaining two rows. Instead, routine screens use plain-language wording and clear button hints. Long explanatory wording is retained in the source and can be inspected with the UART `screen` command or mirrored with `verbose on`.
 
+Each time the backlight comes on after being off, the LCD is initialised again and its text rewritten, which clears random characters caused by interference. If the screen is garbled while lit, let it go dark and touch a pad. It does not happen in modes that keep the backlight on (no sleep, always dim, clock-only dim or on).
+
 The LCD no longer horizontally scrolls long prompts. Each row is fitted to 16 columns. Timer screens use a short activity title on row 1 and the remaining time on row 2.
+
+## PC speaker mode
+
+The device appears to the computer as a USB sound card (USB Audio Class 1, 48 kHz, 16-bit), so Linux needs no driver or script. Use the same USB socket as for the serial console.
+
+| Mode | What the computer sees |
+|---|---|
+| Normal | Serial port |
+| Clock-only | Serial port |
+| PC speaker | USB sound card *Daily Plan Speaker*, no serial port |
+
+**Enter and leave:** Settings > System > **PC speaker**. Each way restarts the device. The clock and the running step are handed over in RAM that survives the restart, so there is no "resume your day?" question. Undo/redo history does not survive. A power cycle, crash, watchdog or the reset button always starts in normal mode. Test mode (a simulated clock) must be ended with `debug reboot` first.
+
+**Spk alarms** (Settings > System, or `speaker alarms on/off` over UART; saved, default on):
+
+| | In speaker mode | After leaving |
+|---|---|---|
+| On | Routine and alarms run. Questions appear and are answered as usual. Alarms and device sounds interrupt the PC audio | Everything carries on |
+| Off | Routine paused, nothing rings, the pads answer nothing | A paused Pomodoro work session starts again in full (or the day moves on if it no longer fits before the work cutoff). Other timers continue with the time they had left |
+
+Changing the setting while in speaker mode follows the same rules.
+
+**Sound:** the PC sends stereo and the device mixes it to mono. The PC's volume and mute work. The device's **Volume** setting (default 30 %) is the loudest the PC can get, and the night guard limits it to 1 % as usual. The amplifier relay switches on when sound arrives and off after 5 s of silence or mute, so the first fraction of a second after a pause is lost. Very short notification sounds may therefore be clipped or missed.
+
+**Screen:** while a question or timer is shown, row 1 alternates with `PC spk: playing`, `quiet`, `muted` or `no PC`. A ringing alarm is shown alone. With alarms off the screen says `PC speaker mode` and whether audio is playing. The screen still locks as usual, so unlock before opening the menu.
+
+Clock-only mode cannot be started in speaker mode, and entering speaker mode ends it. Light sleep is off, the CPU runs at 160 MHz, and the yearly prayer files are not rebuilt until you leave.
+
+**Upload while in speaker mode:** there is no serial port, so tap the reset button first (normal mode returns) and upload as usual. If that does not work: hold **BOOT**, tap **RESET**, release BOOT, upload, then tap RESET.
+
+**How the USB switch works:** the build keeps `ARDUINO_USB_MODE=1` (serial over USB Serial/JTAG). Speaker mode starts TinyUSB, which moves the single USB PHY to USB-OTG. That choice survives a software restart or crash, so `routeUsbToSerialPort()` in `src/speaker.inc` moves it back at every normal start. Keep that call first in `setup()`.
 
 ## Settings menu
 
@@ -105,7 +154,7 @@ Unlock, then hold **Ctrl+Z for 5 s** (a shorter Ctrl+Z is still undo). **Ctrl** 
 | Alarms | Volume, wake order, reset order, music test, night guard | `volume`, `wake order ...`, `wake order reset`, `music play/stop`, `night guard on/off` |
 | Soft audio | Alarm rise, rise from, rise to, rise time, soft start | `rise on/off`, `rise <min> <max> <seconds>`, `softstart on/off` |
 | Day | Day ends, travel mode | `dayend islamic/00:00/fajr-2h/two-thirds`, `travel on/off` |
-| System | Self test, light sleep, power save, WiFi | `selftest`, `light sleep on/off`, `powersave on/off`, `wifi shutdown on/off` |
+| System | PC speaker, speaker alarms, self test, light sleep, power save, WiFi | `speaker alarms on/off`, `selftest`, `light sleep on/off`, `powersave on/off`, `wifi shutdown on/off` |
 
 The city item lists common cities; any other city is chosen with `city` over UART.
 
@@ -125,7 +174,15 @@ Default: Islamic midnight (halfway from sunset to the next Fajr). Also 00:00, Fa
 
 ## Music and the filesystem
 
-Put the track at `data/music.mp3` (128 kbit/s, about 5 MB; the partition is 8 MB and also holds the generated prayer files). Upload it with:
+Replace the track over USB, without a build (MP3, **6 MB** at most):
+
+```bash
+~/.platformio/penv/bin/python tools/device.py music push song.mp3
+```
+
+The new file goes to a temporary file first. It replaces the old one only after its size and CRC32 match, it reads back correctly from flash and it starts with valid MP3 frames; otherwise the old music stays. A few minutes is normal for a large file. Buttons do not respond during the transfer, and it is refused while an alarm rings.
+
+The file partition is 12.4 MB and holds the music, the plan and the generated prayer files. To send the repository's `data/music.mp3` with a build instead (this **replaces the whole filesystem**, including your plan):
 
 ```bash
 pio run -t uploadfs

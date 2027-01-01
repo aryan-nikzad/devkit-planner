@@ -196,7 +196,7 @@ void printDayPlan(int32_t dateKey) {
   auto prayed = [&](uint8_t i) { return today && (saved.prayerDone & (1U << i)); };
 
   Serial.printf("\n=== %s | %s | %s day ===\n", longDate(dateKey).c_str(), prayerTimes.place().city,
-                gym ? "GYM" : "LIBRARY");
+                activityOn(wday).name);
   if (!havePrayer) {
     Serial.println("No prayer times for this date.");
     return;
@@ -209,32 +209,46 @@ void printDayPlan(int32_t dateKey) {
   }
   Serial.println("Ranges are estimates (see 'times'). RING = an alarm sounds.\n");
 
-  const int fajr = prayer.fajrMinute;
-  const int early = fajr - Config::START_BEFORE_FAJR;
+  const int wake = std::min(PlanData::minuteOf(dayPlan, PlanData::T_WAKE, prayer), 720);
+  const int early = std::min(wake, PlanData::minuteOf(dayPlan, PlanData::T_START_FROM, prayer));
+  const int cutoff = PlanData::minuteOf(dayPlan, PlanData::T_WORK_END, prayer);
+  const int relaxCutoff = PlanData::minuteOf(dayPlan, PlanData::T_RELAX_END, prayer);
+  const int gate = PlanData::minuteOf(dayPlan, PlanData::T_GATE, prayer);
+  const int relax = planMinutes(PlanData::M_RELAX), work = planMinutes(PlanData::M_WORK);
+  const int meal = planMinutes(PlanData::M_MEAL);
+  const PlanData::Activity &activity = activityOn(wday);
+  auto listLines = [&](uint8_t list) {
+    for (uint8_t i = 0; i < dayPlan.listCount[list]; ++i) {
+      if (dayPlan.lists[list][i].days & (1U << wday))
+        Serial.printf("  then         %s\n", dayPlan.lists[list][i].screen.name);
+    }
+  };
   dayLine({early, early}, "Start window: press Y to begin your day");
-  dayLine({fajr, fajr}, "Fajr azan. RING only if you have not started:");
+  dayLine({wake, wake}, "Wake-up time. RING only if you have not started:");
   Serial.print("              ");
-  for (uint8_t i = 0; i < 5; ++i) Serial.printf(" %s %s,", WAKE_NAMES[wakeOrder[i]], hm(fajr + 5 * i).c_str());
-  Serial.printf(" stops %s\n", hm(fajr + 25).c_str());
+  for (uint8_t i = 0; i < 5; ++i) Serial.printf(" %s %s,", WAKE_NAMES[wakeOrder[i]], hm(wake + 5 * i).c_str());
+  Serial.printf(" stops %s\n", hm(wake + 25).c_str());
 
-  // Assume you start when Fajr arrives.
-  Span t{fajr, fajr};
-  const int cutoff = Config::WORK_CUTOFF;
+  // Assume you start when the wake-up time arrives.
+  Span t{wake, wake};
   Serial.println("\n MORNING");
-  dayLine(t, "Shower (when done)", done(PF_WAKE_COMPLETE)); t.add(D_SHOWER);
+  if (blockOn(PlanData::B_SHOWER)) { dayLine(t, "Shower (when done)", done(PF_WAKE_COMPLETE)); t.add(D_SHOWER); }
   dayLine(t, "Dress, bathroom, wudu (when done)", done(PF_WAKE_COMPLETE)); t.add(D_DRESS);
+  t.atLeast(prayer.fajrMinute);
   dayLine(t, "Fajr prayer", prayed(0)); t.add(D_PRAYER);
+  listLines(PlanData::L_MORNING);
 
-  const int relaxEnd = std::min<int>(Config::RELAXATION_CUTOFF, t.mid() + Config::RELAXATION_MINUTES);
-  const bool goHome = relaxEnd <= cutoff - Config::HOME_TRIP_MINUTES;
-  if (gym && !goHome) dayLine(t, "Change into your gym suit (you will not come home first)");
-  dayLine(t, "Shoes on, go to the grass (when you are there, press Y)", done(PF_RELAX_COMPLETE));
-  t.add(D_WALK);
-  if (t.low < Config::RELAXATION_CUTOFF) {
-    dayLine(t, "Relax outside, up to 90 min", done(PF_RELAX_COMPLETE));
-    t = {std::min<int>(t.low + Config::RELAXATION_MINUTES, Config::RELAXATION_CUTOFF),
-         std::min<int>(t.high + Config::RELAXATION_MINUTES, Config::RELAXATION_CUTOFF)};
-    dayLine(t, "RING: relaxation finished", done(PF_RELAX_COMPLETE));
+  const int relaxEnd = std::min<int>(relaxCutoff, t.mid() + relax);
+  const bool goHome = !blockOn(PlanData::B_RELAX) || relaxEnd <= cutoff - planMinutes(PlanData::M_HOME_TRIP);
+  if (blockOn(PlanData::B_RELAX)) {
+    if (gym && !goHome) dayLine(t, "Change into sport clothes (you will not come home first)");
+    dayLine(t, "Shoes on, go to the grass (when you are there, press Y)", done(PF_RELAX_COMPLETE));
+    t.add(D_WALK);
+    if (t.low < relaxCutoff) {
+      dayLine(t, "Relax outside, up to " + String(relax) + " min", done(PF_RELAX_COMPLETE));
+      t = {std::min<int>(t.low + relax, relaxCutoff), std::min<int>(t.high + relax, relaxCutoff)};
+      dayLine(t, "RING: relaxation finished", done(PF_RELAX_COMPLETE));
+    }
   }
 
   bool dhuhrShown = false;
@@ -242,7 +256,7 @@ void printDayPlan(int32_t dateKey) {
     if (dhuhrShown || t.mid() < prayer.dhuhrMinute) return;
     dhuhrShown = true;
     dayLine(t, "Dhuhr + Asr prayer", prayed(1)); t.add(D_PRAYER);
-    if (t.mid() + Config::MEAL_RECOMMENDED_MINUTES <= cutoff) {
+    if (blockOn(PlanData::B_LUNCH) && t.mid() + meal <= cutoff) {
       dayLine(t, "Lunch? cook if needed (timer counts up)"); t.add(D_COOK);
       dayLine(t, "Eat lunch (timer counts up)"); t.add(D_EAT);
     }
@@ -250,21 +264,28 @@ void printDayPlan(int32_t dateKey) {
 
   if (goHome) {
     Serial.println("\n HOME: PLAN AND WORK");
-    dayLine(t, "Go home, change clothes (when done)", done(PF_RETURNED_HOME_AM)); t.add(D_HOME);
+    if (blockOn(PlanData::B_RELAX)) {
+      dayLine(t, "Go home, change clothes (when done)", done(PF_RETURNED_HOME_AM)); t.add(D_HOME);
+    }
     dhuhrAndLunch();
-    dayLine(t, "Room messy? Y = tidy in 25 min sessions", done(PF_ORGANIZE_COMPLETE)); t.add(D_TIDY);
-    dayLine(t, "Plan on paper: goal, stages, tasks", done(PF_MASTER_COMPLETE)); t.add(D_PLAN);
+    if (blockOn(PlanData::B_ORGANIZE)) {
+      dayLine(t, "Room messy? Y = tidy in sessions", done(PF_ORGANIZE_COMPLETE)); t.add(D_TIDY);
+    }
+    if (blockOn(PlanData::B_MASTERPLAN)) {
+      dayLine(t, "Plan on paper: goal, stages, tasks", done(PF_MASTER_COMPLETE)); t.add(D_PLAN);
+    }
+    listLines(PlanData::L_BEFORE_WORK);
     dhuhrAndLunch();
 
     int session = 0;
-    while (t.mid() + Config::POMODORO_MINUTES <= cutoff && session < 30) {
+    while (blockOn(PlanData::B_WORK) && t.mid() + work <= cutoff && session < 30) {
       ++session;
-      const int length = Config::POMODORO_MINUTES;
-      const int rest = session % 4 == 0 ? Config::LONG_BREAK_MINUTES : Config::SHORT_BREAK_MINUTES;
-      Span end = t; end.add(length, length);
+      const int rest = session % planMinutes(PlanData::M_LONG_EVERY) == 0
+                         ? planMinutes(PlanData::M_LONG_BREAK) : planMinutes(PlanData::M_SHORT_BREAK);
+      Span end = t; end.add(work, work);
       dayLine(t, "Work session " + String(session) + ", RING at " + hm(end.mid()), done(PF_WORK_OVER));
       t = end;
-      if (t.mid() + rest + length > cutoff) break;
+      if (t.mid() + rest + work > cutoff) break;
       t.add(rest, rest); // The break also ends on its own.
       dhuhrAndLunch();
     }
@@ -277,19 +298,24 @@ void printDayPlan(int32_t dateKey) {
     dayLine(t, "Bathroom, get dressed for going out"); t.add(D_PREPARE);
   }
   dayLine(t, "Go to the park (press Y when there)");
-  t.atLeast(Config::GYM_GATE);
-  dayLine({Config::GYM_GATE, Config::GYM_GATE}, "Gate opens: talk with her? (up to 2 calls)");
-  dayLine(t, "  each call 25 min, then 5 min break; RING if you must end it");
-  dayLine(t, String(gym ? "Gym" : "Library reading") + ": 25 min sessions, RING at each end", done(PF_GYMLIB_COMPLETE));
-  dayLine(t, "  5 min break, then 'continue?' Y repeats, Z finishes", done(PF_GYMLIB_COMPLETE));
+  t.atLeast(gate);
+  if (blockOn(PlanData::B_CALL)) {
+    dayLine({gate, gate}, "Gate opens: call " + String(dayPlan.who) + "? (up to " + String(dayPlan.callLimit) + " calls)");
+    dayLine(t, "  each call " + String(planMinutes(PlanData::M_CALL)) + " min, then a break; RING if you must end it");
+  }
+  dayLine(t, String(activity.name) + ": " + String(planMinutes(PlanData::M_SESSION)) + " min sessions, RING at each end",
+          done(PF_GYMLIB_COMPLETE));
+  dayLine(t, "  break, then 'continue?' Y repeats, Z finishes", done(PF_GYMLIB_COMPLETE));
   Serial.println("  then         Go home and change clothes (when done)");
 
-  Serial.println("\n EVENING (when you finish; a restart after 18:30 jumps here)");
+  Serial.printf("\n EVENING (when you finish; a restart after %s jumps here)\n",
+                hm(PlanData::minuteOf(dayPlan, PlanData::T_EVENING, prayer)).c_str());
+  listLines(PlanData::L_EVENING);
   Serial.println("  then         Can you pray? (Y / Z)");
   Serial.printf("  after %s  Maghrib + Isha, shown at the next step%s\n", hm(prayer.maghribMinute).c_str(),
                 prayed(2) ? "  [done]" : "");
-  Serial.println("  then         Hungry? cook / eat dinner (timers count up)");
-  Serial.println("  then         PC off, water + teeth, bathroom, bed, plug in device, lights off");
+  if (blockOn(PlanData::B_DINNER)) Serial.println("  then         Hungry? cook / eat dinner (timers count up)");
+  listLines(PlanData::L_BEDTIME);
   t = {0, 0}; t.add(D_SLEEP);
   Serial.printf("  takes        about %d-%d min for the sleep routine%s\n", t.low, t.high,
                 done(PF_SLEEP_COMPLETE) ? "  [done]" : "");
@@ -401,7 +427,7 @@ void applyPlace(const Place &place) {
   PrayerDay day{};
   const bool haveTime = getLocalTimeSafe(local);
   if (haveTime && prayerTimes.find(makeDateKey(local), day)) {
-    bootedBeforeFajr = currentMinuteOfDay(local) < day.fajrMinute;
+    bootedBeforeFajr = currentMinuteOfDay(local) < wakeMinute(makeDateKey(local));
     if (!travelMode && !hasAnyProgress() &&
         (state == State::SLEEP_SCREEN || state == State::START_PROMPT)) chooseStartScreen();
     else if (!travelMode && state == State::WAIT_GATE) startGateWait();
@@ -725,8 +751,8 @@ void serviceFeatures() {
   static bool nearFajr = true;
   tm clock{};
   int32_t toFajr = 0;
-  if (getLocalTimeSafe(clock) && secondsToNextFajr(clock, toFajr)) {
-    const bool near = toFajr <= Config::START_BEFORE_FAJR * 60L || wakeElapsedSeconds(clock) >= 0;
+  if (getLocalTimeSafe(clock) && secondsToNextWake(clock, toFajr)) {
+    const bool near = toFajr <= startLeadMinutes(makeDateKey(clock)) * 60L || wakeElapsedSeconds(clock) >= 0;
     if (near && !nearFajr && clockOnlyMode && clockAutoEnd) {
       setClockOnly(false);
       wakeScreen();
@@ -738,7 +764,8 @@ void serviceFeatures() {
   recordToday();
   // Writing a year takes a moment, so only do it while nothing needs attention.
   tm local{};
-  if (getLocalTimeSafe(local) && !debugClockEnabled && !debugSessionActive && !isAlarmState() &&
+  // Not while playing PC audio: a long write would be heard.
+  if (getLocalTimeSafe(local) && !speakerMode && !debugClockEnabled && !debugSessionActive && !isAlarmState() &&
       timerMode == TimerMode::NONE && !buttonC.lastRawPressed && !buttonD.lastRawPressed &&
       !buttonE.lastRawPressed) {
     prayerTimes.maintain(local.tm_year + 1900);
